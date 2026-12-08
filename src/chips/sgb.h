@@ -14,6 +14,10 @@ bool sgbLoad(const unsigned char* rom, size_t size, const unsigned char* boot, s
 void sgbUnload(void);
 bool sgbLoaded(void);
 void sgbReset(void);
+// The Super Game Boy Recompiler option: the Game Boy's code run as the host's, where Arqulators has a
+// recompiler for this host (sgbHasRecompiler), or on the interpreter. Takes effect at once.
+void sgbSetRecompiler(bool on);
+bool sgbHasRecompiler(void);
 // Runs about that many dots (4 MiHz clocks); says how many it ran. Its sound comes out as sample
 // pairs, left then right, one pair for every 128 dots.
 unsigned sgbRun(unsigned dots, unsigned* samples, const int16_t** audio);
@@ -27,6 +31,9 @@ void sgbRtcWrite(void);
 size_t sgbStateSize(void);
 void sgbStateSave(void* data);
 bool sgbStateLoad(const void* data, size_t size);
+// How much shorter the Game Boy's state was from a 32-bit build before arqulators' stateEnd (its
+// gb/gb.h): the bytes missing at its end, which are 0. None without a Game Boy.
+size_t sgbNarrowShortfall(void);
 
 // The ICD2's, which the Game Boy calls: a JOYP write, which gives back the four input bits, the same
 // bits for a read, and a line's shades (0 to 3) as they are done.
