@@ -53,6 +53,13 @@ static void layout(u32 sizes[23]) {
 	sizes[22] = sizeof(satellaview);
 }
 
+// A part the cartridge may not have: none is no memory and no bytes, which memcpy isn't given.
+static void copyPart(void* to, const void* from, size_t size) {
+	if (size) {
+		memcpy(to, from, size);
+	}
+}
+
 // What a BS-X cartridge adds: its PSRAM, and a flash pack's contents. Then the Sufami Turbo
 // cartridges' save RAM, and the Super Game Boy's Game Boy.
 static u32 extraSize(void) {
@@ -75,11 +82,11 @@ static u8* putExtra(u8* out) {
 		out += size;
 	}
 	data = bsData(&size);
-	memcpy(out, data, size);
+	copyPart(out, data, size);
 	out += size;
 	for (int slot = 0; slot < 2; slot++) {
 		data = sufamiRam(slot, &size);
-		memcpy(out, data, size);
+		copyPart(out, data, size);
 		out += size;
 	}
 	if (sgbStateSize()) {
@@ -89,6 +96,7 @@ static u8* putExtra(u8* out) {
 	return out;
 }
 
+// The Super Game Boy's part is loaded before the rest (stateLoad), and passed over here.
 static const u8* getExtra(const u8* in) {
 	u32 size = 0;
 	u8* data;
@@ -98,17 +106,14 @@ static const u8* getExtra(const u8* in) {
 		in += size;
 	}
 	data = bsData(&size);
-	memcpy(data, in, size);
+	copyPart(data, in, size);
 	in += size;
 	for (int slot = 0; slot < 2; slot++) {
 		data = sufamiRam(slot, &size);
-		memcpy(data, in, size);
+		copyPart(data, in, size);
 		in += size;
 	}
-	if (sgbStateSize()) {
-		sgbStateLoad(in, sgbStateSize());
-		in += sgbStateSize();
-	}
+	in += sgbStateSize();
 	return in;
 }
 
@@ -165,7 +170,7 @@ bool stateSave(void* data, size_t size) {
 	PUT(competition);
 	PUT(pirate);
 	PUT(satellaview);
-	memcpy(out, cart.ram, cart.ramSize);
+	copyPart(out, cart.ram, cart.ramSize);
 	out += cart.ramSize;
 	out = putExtra(out);
 	memcpy(out, ppuCanvas, ppu.drawnTo * sizeof(u32));
@@ -229,8 +234,31 @@ bool stateLoad(const void* data, size_t size) {
 		return false;
 	}
 
-	// Whether the machine is PAL comes from the cartridge, which a state can't change.
-	bool pal = sys.pal;
+	// The Super Game Boy's Game Boy checks its part before taking it (arqGB's gbLoadState) and refuses
+	// one for another cartridge or model, leaving the Game Boy as it was: it goes first, so nothing of
+	// the rest has been taken then. Its part is the last before the canvas.
+	if (sgbStateSize()) {
+		const size_t at = stateSize() - sizeof(ppuCanvas) - (sizeof(ppu) - ppuSize) - (sizeof(input) - inputSize) - sgbStateSize();
+		if (!sgbStateLoad((const u8*) data + at, sgbStateSize())) {
+			return false;
+		}
+	}
+
+	// What comes from the cartridge, the console's crystals and the options, which a state can't
+	// change: whether the machine is PAL and its two crystals' frequencies, every part's clock step
+	// (a divisor, and their loops' step: at 0 they never stop), the NEC DSP's chip and clock, the
+	// Super Game Boy's oscillator and whether a memory pack is mask ROM. The Game Boy's own step is
+	// the divider's the state has (icdLoaded).
+	struct Thread* const threads[] = { &cpu.th, &smp.th, &dsp.th, &ppu.th, &necdsp.th, &sa1.th, &gsu.th, &cx4.th,
+		&spc7110.th, &epsonRtc.th, &sharpRtc.th, &st018.th, &bsmemory.th, &icd.th, &competition.th, &msu1.th };
+	enum { THREADS = sizeof(threads) / sizeof(threads[0]) };
+	u64 steps[THREADS];
+	for (int n = 0; n < THREADS; ++n) {
+		steps[n] = threads[n]->scalar;
+	}
+	const struct System host = sys;
+	const u32 necFrequency = necdsp.frequency, icdFrequency = icd.frequency;
+	const bool uPD96050 = necdsp.uPD96050, packRom = bsmemory.rom;
 
 	const u8* in = (const u8*) data + sizeof(header);
 	GET(sys);
@@ -267,18 +295,45 @@ bool stateLoad(const void* data, size_t size) {
 	GET(competition);
 	GET(pirate);
 	GET(satellaview);
-	memcpy(cart.ram, in, cart.ramSize);
+	// The host's again, before the extra part, whose size depends on whether the pack is mask ROM.
+	for (int n = 0; n < THREADS; ++n) {
+		threads[n]->scalar = steps[n];
+	}
+	sys.pal = host.pal;
+	sys.cpuFrequency = host.cpuFrequency;
+	sys.apuFrequency = host.apuFrequency;
+	stateBool(&sys.frameEvent);
+	necdsp.frequency = necFrequency;
+	necdsp.uPD96050 = uPD96050;
+	icd.frequency = icdFrequency;
+	bsmemory.rom = packRom;
+	copyPart(cart.ram, in, cart.ramSize);
 	in += cart.ramSize;
 	in = getExtra(in);
 	if (cart.msu1) {
 		msu1Reopen();
 	}
+	cpuLoaded();
+	smpLoaded();
 	dspLoaded();
+	necdspLoaded();
 	smpClocksMoved();
 	ppuLoaded();
 	gsuLoaded();
 	if (cart.sa1) {
 		sa1Loaded();
+	}
+	if (cart.cx4) {
+		cx4Loaded();
+	}
+	if (cart.mcc) {
+		mccLoaded();
+	}
+	if (bsRunning()) {
+		bsLoaded();
+	}
+	if (cart.icd) {
+		icdLoaded();
 	}
 	if (cart.sdd1) {
 		sdd1Loaded();
@@ -286,11 +341,13 @@ bool stateLoad(const void* data, size_t size) {
 	if (cart.spc7110) {
 		spc7110Loaded();
 	}
+	if (cart.epsonRtc) {
+		epsonRtcLoaded();
+	}
 	if (cart.st018) {
 		st018Loaded();
 	}
 
-	sys.pal = pal;
 	if (ppu.drawnTo > CANVAS_WIDTH * CANVAS_HEIGHT) {
 		ppu.drawnTo = 0;
 	}
