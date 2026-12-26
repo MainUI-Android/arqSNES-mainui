@@ -23,11 +23,11 @@ static inline void dmaEdge(void);
 
 // Fast mode's accesses, unless a gun is plugged in: worked out once an instruction.
 static bool fastNow;
-// Balanced mode's reads of plain memory (readPlain), unless a gun is plugged in: worked out once a frame.
-static bool plainReads;
-// The pages it reads from: with an S-DD1 its ROM too, whose fast pages are what its reader gives without a
-// DMA under way.
-static const u8* const* plainPages = busDirectPages;
+// The pages Balanced mode reads plain memory from (readPlain), worked out once a frame: with an S-DD1 its
+// ROM too, whose fast pages are what its reader gives without a DMA under way; none with a gun plugged
+// in, another CPU clock or another mode.
+static const u8* const noPages[0x10000];
+static const u8* const* plainPages = noPages;
 // Balanced and Fast: where on this line the next of the counters' events is (0: to be worked out).
 static u32 fastNext;
 static void fastCatch(void);
@@ -695,11 +695,55 @@ static struct {
 	struct SmpPortWrite write;
 } apuHeld;
 // Fast mode: reads of the APU's ports that come close together have the SMP run on this thread, as
-// waiting for the APU's thread takes longer than the little it has to do between them.
+// waiting for the APU's thread takes longer than the little it has to do between them. Balanced: only
+// reads closer still do (32 in four lines). At a few a line the thread keeps on, and is told of the
+// CPU's clock four times a line, so that a read finds it nearly there.
 static struct {
 	u64 last;
+	u64 from;  // Balanced: where the four lines counted began
+	u64 next;  // Balanced: the clock the thread is next told of, or ~0
 	u32 close;
-} apuPace;
+} apuPace = {.next = ~(u64) 0};
+
+static void apuPaceRead(void) {
+	u64 line = (u64) 1364 * cpu.th.scalar, since = cpu.th.clock - apuPace.last;
+	apuPace.last = cpu.th.clock;
+	if (systemFast) {
+		if (since >= line) {
+			apuPace.close = 0;
+			smpThreaded = true;
+		} else if (++apuPace.close == 4) {
+			smpDrain();
+			smpThreaded = false;
+		}
+		return;
+	}
+	if (since >= line || cpu.th.clock - apuPace.from >= 4 * line) {
+		if (since >= line || apuPace.close < 32) {
+			smpThreaded = true;
+		}
+		apuPace.from = cpu.th.clock;
+		apuPace.close = 0;
+	}
+	if (++apuPace.close == 32) {
+		smpDrain();
+		smpThreaded = false;
+	}
+	// A clock set before the clocks were last taken back is too far on, and is set again.
+	if (since < line && apuPace.next - cpu.th.clock > line / 4) {
+		apuPace.next = cpu.th.clock + line / 4;
+	}
+}
+
+static void apuPaceTell(void) {
+	u64 line = (u64) 1364 * cpu.th.scalar;
+	if (!smpThreaded || systemFast || cpu.th.clock - apuPace.last >= 2 * line) {
+		apuPace.next = ~(u64) 0;
+		return;
+	}
+	smpPostNear(cpu.th.clock);
+	apuPace.next = cpu.th.clock + line / 4;
+}
 
 void cpuFrameStart(void) {
 	clockLeft = 0;
@@ -707,8 +751,7 @@ void cpuFrameStart(void) {
 	wait.catches = fastCatches;
 	fastPlan();
 	fastWaitChoose();
-	plainReads = systemBalanced && !systemFast && !inputGuns;
-	plainPages = cart.sdd1 ? busFastPages : busDirectPages;
+	plainPages = !systemBalanced || systemFast || inputGuns || systemCpuClock != 4 ? noPages : cart.sdd1 ? busFastPages : busDirectPages;
 	wait.unsafe = false;
 	wait.hvbjoy = false;
 	wait.apu = false;
@@ -756,18 +799,28 @@ static u8 readSlow(u32 address);
 // Balanced mode, without a gun: a read of plain memory that ends before the line's next event, with no
 // DMA, multiplication or division under way, only moves the clock on. readSlow does the same the long
 // way round, and the rest.
+_Static_assert(offsetof(struct Cpu, status.hdmaPending) - offsetof(struct Cpu, status.dmaActive) == 2 &&
+               offsetof(struct Cpu, status.hdmaMode) - offsetof(struct Cpu, status.dmaActive) == 3 &&
+               offsetof(struct Cpu, alu.divctr) - offsetof(struct Cpu, alu.mpyctr) == 4, "readPlain looks at these together");
 static __attribute__((noinline)) u8 readPlain(u32 address) {
 	u32 at = address & 0x40e000 ? address : 0x7e0000 | (address & 0x1fff);
 	const u8* memory = plainPages[at >> 8];
 	u32 clocks = fastWait[address >> 8];
-	if (!memory || !plainReads || cpu.counter.hcounter + clocks >= fastNext || systemCpuClock != 4 || cpu.status.dmaActive ||
-	    cpu.status.dmaPending || cpu.status.hdmaPending || cpu.alu.mpyctr || cpu.alu.divctr) {
+	u32 h = cpu.counter.hcounter + clocks;
+	// The three DMA flags, less the byte after them, and the two counters.
+	static const u8 flags[4] = { 0xff, 0xff, 0xff, 0 };
+	u32 dma, dmaMask;
+	u64 alu;
+	memcpy(&dma, &cpu.status.dmaActive, sizeof(dma));
+	memcpy(&dmaMask, flags, sizeof(dmaMask));
+	memcpy(&alu, &cpu.alu.mpyctr, sizeof(alu));
+	if (__builtin_expect(!memory || h >= fastNext || ((dma & dmaMask) | alu), 0)) {
 		return readSlow(address);
 	}
 	cpu.status.irqLock = 0;
 	cpu.status.clockCount = clocks;
 	cpu.counterCpu += clocks;
-	cpu.counter.hcounter += clocks;
+	cpu.counter.hcounter = h;
 	threadStep(&cpu.th, clocks);
 	R.mar = address;
 	return R.mdr = memory[at & 0xff];
@@ -1451,15 +1504,7 @@ static u8 readAPU(u32 address, u8 data) {
 		apuHeld.on = false;
 	}
 	if (smpThreadable) {
-		u64 since = cpu.th.clock - apuPace.last;
-		apuPace.last = cpu.th.clock;
-		if (since >= (u64) 1364 * cpu.th.scalar) {
-			apuPace.close = 0;
-			smpThreaded = true;
-		} else if (++apuPace.close == 4) {
-			smpDrain();
-			smpThreaded = false;
-		}
+		apuPaceRead();
 	}
 	syncSmp();
 	smpDrain();
@@ -1974,6 +2019,9 @@ void cpuRunFast(void) {
 }
 
 void cpuMain(void) {
+	if (cpu.th.clock >= apuPace.next) {
+		apuPaceTell();
+	}
 	fastNow = systemFast && !inputGuns && !cpu.status.dmaPending;
 	if (fastAccess()) {
 		if (cpu.counter.hcounter + fastPendingClocks() >= fastNext) {

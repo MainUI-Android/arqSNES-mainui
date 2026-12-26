@@ -1312,6 +1312,7 @@ static void writeVRAM(bool byte, u8 data) {
 	if (rendering()) {
 		return;
 	}
+	fastPpuJobsFence();
 	u16* word = vramAt(addressVRAM());
 	*word = byte ? (*word & 0x00ff) | data << 8 : (*word & 0xff00) | data;
 	++vramWrites;
@@ -1965,6 +1966,7 @@ u64 ppuVramDmaUntil(void) {
 
 // Count bytes, each to $2118 or $2119 (high), as writeVRAM would land them.
 void ppuVramDma(const u8* data, const u8* high, u32 count) {
+	fastPpuJobsFence();
 	bool threaded = fastThreaded();
 	u16 address = ppu.io.vramAddress, size = ppu.io.vramIncrementSize;
 	u8 mapping = ppu.io.vramMapping, mode = ppu.io.vramIncrementMode;
@@ -2152,6 +2154,10 @@ static u32 linePixels[4][256];
 // the sub screen's, and linePixels the main screen's, for a background whose lineWide is set.
 static u32 linePixelsSub[4][256];
 static bool lineWide[4];
+// A background whose linePixels bgLineBalanced has left to be drawn.
+static bool lineLeft[4];
+// One whose linePixels are known to be clear.
+static bool lineClear[4];
 
 static inline const u32* lineSub(u32 n) {
 	return lineWide[n] ? linePixelsSub[n] : linePixels[n];
@@ -2334,180 +2340,152 @@ static inline __attribute__((always_inline)) void tilePixels(u32* out, u64 color
 	}
 }
 
-// Balanced mode: a whole line of a tiled background without the mosaic, its pixels only (what the
-// tiles' shift registers and the mosaic are left with isn't kept: no line is drawn in parts).
 // Balanced mode: the tiles of a background's current row of tiles, kept while nothing they come
 // from changes.
 struct RowKey {
-	u32 vramWrites, row, hscroll, screenAddress, screenSize, tileSize, tiledataAddress, mode, bgMode, priority, vramMask;
+	u32 vramWrites, row, hscroll, scrolled, screenAddress, screenSize, tileSize, tiledataAddress, mode, bgMode, priority, vramMask;
 };
 struct RowTile {
 	u16 origin, character;
 	u8 group, priority;
 	bool hmirror, vmirror;
 };
-static struct RowCache {
+struct RowCache {
 	struct RowKey key;
 	struct RowTile tiles[33];
 	bool valid;
-} rowCaches[4];
+};
 
-static void bgLineBalanced(u32 n, bool opt) {
-	struct Background* bg = &ppu.bg[n];
-	lineWide[n] = false;
-	u32 mode = bg->io.mode;
-	u32 planes = 1u << mode;
-	u32 vpixel = VCOUNTER;
-	u32 hscroll = bg->io.hoffset;
-	u32 vscroll = bg->io.voffset;
-	u32 hsize = 256u << bg->io.tileSize << (bg->io.screenSize & 1);
-	u32 vsize = 256u << bg->io.tileSize << (bg->io.screenSize >> 1 & 1);
-	u32 tiles = 3 + bg->io.tileSize;
-	u32 hscreen = bg->io.screenSize & 1 ? 32 << 5 : 0;
-	u32 vscreen = bg->io.screenSize & 2 ? 32 << (5 + (bg->io.screenSize & 1)) : 0;
-	u32 characterMask = ppu.vramMask >> (3 + mode);
-	u32 characterIndex = bg->io.tiledataAddress >> (3 + mode);
-	u32 paletteOffset = ppu.io.bgMode == 0 ? bg->id << 5 : 0;
-	u32 paletteSize = 2 << mode;
-	u32 scrolled = bg->pixelCounter;
-	u32* out = linePixels[n];
-	bool mosaic = bg->mosaic.enable;
-	if (mosaic) {
-		vpixel -= mosaicVoffset();
+// What a line of a tiled background is drawn from, besides VRAM.
+struct BgLine {
+	u32 vramWrites, vpixel, hscroll, vscroll, scrolled;
+	u16 screenAddress, tiledataAddress;
+	u8 id, mode, bgMode, screenSize, priority[2];
+	u16 mosaic;  // its size, or 1 where the mosaic is off
+	bool tileSize, opt;
+	u16 optH[34], optV[34];
+};
+
+// The lines bgLineBalanced has left to draw: by the picture's thread, or by bgLinesReady.
+static struct BgLine bgLines[4];
+
+// The k-th of a line's 33 tiles, and where in it the line is.
+static inline __attribute__((always_inline)) struct RowTile bgTileAt(const struct BgLine* l, u32 k, u32* fine) {
+	u32 tiles = 3 + l->tileSize;
+	u32 hpixel = k << 3;
+	u32 hoffset = hpixel + l->hscroll;
+	u32 voffset = l->vpixel + l->vscroll;
+	if (l->opt) {
+		u32 hlookup = l->optH[k];
+		u32 vlookup = l->optV[k];
+		u32 valid = 13 + l->id;
+		if (l->bgMode == 4) {
+			if (hlookup >> valid & 1) {
+				if (!(hlookup & 0x8000)) {
+					hoffset = hpixel + (hlookup & ~7) + (l->hscroll & 7);
+				} else {
+					voffset = l->vpixel + vlookup;
+				}
+			}
+		} else {
+			if (hlookup >> valid & 1) {
+				hoffset = hpixel + (hlookup & ~7) + (l->hscroll & 7);
+			}
+			if (vlookup >> valid & 1) {
+				voffset = l->vpixel + vlookup;
+			}
+		}
 	}
+	hoffset &= (256u << l->tileSize << (l->screenSize & 1)) - 1;
+	voffset &= (256u << l->tileSize << (l->screenSize >> 1 & 1)) - 1;
+	*fine = voffset;
+	u32 htile = hoffset >> tiles;
+	u32 vtile = voffset >> tiles;
+	u16 offset = (htile & 31) | (vtile & 31) << 5;
+	if (htile & 0x20) {
+		offset += l->screenSize & 1 ? 32 << 5 : 0;
+	}
+	if (vtile & 0x20) {
+		offset += l->screenSize & 2 ? 32 << (5 + (l->screenSize & 1)) : 0;
+	}
+	u16 attributes = *vramAt((u16) (l->screenAddress + offset));
+	struct RowTile t;
+	t.character = attributes & 0x3ff;
+	t.group = attributes >> 10 & 7;
+	t.priority = l->priority[attributes >> 13 & 1];
+	t.hmirror = attributes >> 14 & 1;
+	t.vmirror = attributes >> 15 & 1;
+	if (tiles == 4 && (bool) (hoffset & 8) != t.hmirror) {
+		t.character = (t.character + 1) & 0x3ff;
+	}
+	if (tiles == 4 && (bool) (voffset & 8) != t.vmirror) {
+		t.character = (t.character + 16) & 0x3ff;
+	}
+	t.origin = (t.character + (l->tiledataAddress >> (3 + l->mode))) & (ppu.vramMask >> (3 + l->mode));
+	return t;
+}
+
+static inline u32 bgTileAddress(const struct BgLine* l, const struct RowTile* t, u32 fine) {
+	return (t->origin << (3 + l->mode)) + ((t->vmirror ? fine ^ 7 : fine) & 7);
+}
+
+// A tile's eight pixels on the line, a byte of color each.
+static inline __attribute__((always_inline)) u64 bgTileColors(u32 planes, u32 address, bool hmirror) {
+	const u64* bytes = planeBytes[hmirror];
+	u64 colors = 0;
+	for (u32 index = 0; index < planes; ++index) {
+		u16 data = *vramAt(address + (index << 3));
+		colors |= (bytes[data & 0xff] | bytes[data >> 8] << 1) << (index * 2);
+	}
+	return colors;
+}
+
+// The line's pixels, on either thread: of the PPU, only VRAM is looked at, which isn't written while the
+// picture's thread has lines to draw.
+static void bgLineDraw(const struct BgLine* l, struct RowCache* cache, u32* out) {
+	u32 planes = 1u << l->mode;
+	u32 paletteOffset = l->bgMode == 0 ? l->id << 5 : 0;
+	u32 paletteSize = 2 << l->mode;
 
 	// Off the offset-per-tile modes, the tiles of a row of tiles come from the same name table
 	// entries on each of its lines.
-	u32 rowVoffset = (vpixel + vscroll) & (vsize - 1);
+	u32 rowVoffset = (l->vpixel + l->vscroll) & ((256u << l->tileSize << (l->screenSize >> 1 & 1)) - 1);
 	struct RowKey key;
 	memset(&key, 0, sizeof(key));
-	key.vramWrites = vramWrites;
+	key.vramWrites = l->vramWrites;
 	key.row = rowVoffset >> 3;
-	key.hscroll = hscroll;
-	key.screenAddress = bg->io.screenAddress;
-	key.screenSize = bg->io.screenSize;
-	key.tileSize = bg->io.tileSize;
-	key.tiledataAddress = bg->io.tiledataAddress;
-	key.mode = mode;
-	key.bgMode = ppu.io.bgMode;
-	key.priority = bg->io.priority[0] | bg->io.priority[1] << 8;
+	key.hscroll = l->hscroll;
+	key.scrolled = l->scrolled;
+	key.screenAddress = l->screenAddress;
+	key.screenSize = l->screenSize;
+	key.tileSize = l->tileSize;
+	key.tiledataAddress = l->tiledataAddress;
+	key.mode = l->mode;
+	key.bgMode = l->bgMode;
+	key.priority = l->priority[0] | l->priority[1] << 8;
 	key.vramMask = ppu.vramMask;
-	struct RowCache* cache = &rowCaches[n];
-	bool cached = !opt && cache->valid && !memcmp(&cache->key, &key, sizeof(key));
+	bool cached = !l->opt && cache->valid && !memcmp(&cache->key, &key, sizeof(key));
 
-	for (u32 k = 0, x = 0; k < 33; ++k) {
-		u32 voffset, character, group, priority;
-		bool hmirror, vmirror;
-		u16 origin;
+	for (u32 k = 0, x = 0; x < 256; ++k) {
+		u32 fine = rowVoffset;
+		struct RowTile t;
 		if (cached) {
-			const struct RowTile* t = &cache->tiles[k];
-			voffset = rowVoffset;
-			character = t->character;
-			group = t->group;
-			priority = t->priority;
-			hmirror = t->hmirror;
-			vmirror = t->vmirror;
-			origin = t->origin;
+			t = cache->tiles[k];
 		} else {
-			u32 hpixel = k << 3;
-			u32 hoffset = hpixel + hscroll;
-			voffset = vpixel + vscroll;
-			if (opt) {
-				u32 hlookup = lineOptH[k];
-				u32 vlookup = lineOptV[k];
-				u32 valid = 13 + bg->id;
-				if (ppu.io.bgMode == 4) {
-					if (hlookup >> valid & 1) {
-						if (!(hlookup & 0x8000)) {
-							hoffset = hpixel + (hlookup & ~7) + (hscroll & 7);
-						} else {
-							voffset = vpixel + vlookup;
-						}
-					}
-				} else {
-					if (hlookup >> valid & 1) {
-						hoffset = hpixel + (hlookup & ~7) + (hscroll & 7);
-					}
-					if (vlookup >> valid & 1) {
-						voffset = vpixel + vlookup;
-					}
-				}
-			}
-			hoffset &= hsize - 1;
-			voffset &= vsize - 1;
-			u32 htile = hoffset >> tiles;
-			u32 vtile = voffset >> tiles;
-			u16 offset = (htile & 31) | (vtile & 31) << 5;
-			if (htile & 0x20) {
-				offset += hscreen;
-			}
-			if (vtile & 0x20) {
-				offset += vscreen;
-			}
-			u16 attributes = *vramAt((u16) (bg->io.screenAddress + offset));
-			character = attributes & 0x3ff;
-			group = attributes >> 10 & 7;
-			priority = bg->io.priority[attributes >> 13 & 1];
-			hmirror = attributes >> 14 & 1;
-			vmirror = attributes >> 15 & 1;
-			if (tiles == 4 && (bool) (hoffset & 8) != hmirror) {
-				character = (character + 1) & 0x3ff;
-			}
-			if (tiles == 4 && (bool) (voffset & 8) != vmirror) {
-				character = (character + 16) & 0x3ff;
-			}
-			origin = (character + characterIndex) & characterMask;
-			if (!opt) {
-				cache->tiles[k] = (struct RowTile) { origin, character, group, priority, hmirror, vmirror };
+			t = bgTileAt(l, k, &fine);
+			if (!l->opt) {
+				cache->tiles[k] = t;
 			}
 		}
-		if (vmirror) {
-			voffset ^= 7;
-		}
-		u32 address = (origin << (3 + mode)) + (voffset & 7);
-		const u64* bytes = planeBytes[hmirror];
-		u64 colors = 0;
-		for (u32 index = 0; index < planes; ++index) {
-			u16 data = *vramAt(address + (index << 3));
-			colors |= (bytes[data & 0xff] | bytes[data >> 8] << 1) << (index * 2);
-		}
-		if (k == 32) {
-			// The last tile's pixels past the screen's edge stay in its shift registers, as Exact
-			// leaves them (a background the next line's mode doesn't use shows them).
-			struct BgTile* tile = &bg->tiles[32];
-			tile->character = character;
-			tile->paletteGroup = group;
-			tile->priority = priority;
-			tile->hmirror = hmirror;
-			tile->vmirror = vmirror;
-			tile->address = address;
-			tile->palette = paletteOffset + (group << paletteSize);
-			const u16* spread = planeSpread[hmirror];
-			memset(tile->data, 0, sizeof(tile->data));
-			for (u32 index = 0; index < planes; ++index) {
-				u16 data = *vramAt(address + (index << 3));
-				tile->data[index] = (spread[data & 0xff] | spread[data >> 8] << 1) >> (scrolled * 2);
-			}
-		}
-
-		u32 first = k ? 0 : scrolled;
+		u64 colors = bgTileColors(planes, bgTileAddress(l, &t, fine), t.hmirror);
+		u32 first = k ? 0 : l->scrolled;
 		u32 count = 8 - first;
 		if (count > 256 - x) {
 			count = 256 - x;
 		}
-		if (!count) {
-			break;
-		}
 		colors >>= first * 8;
-		u8 palette = paletteOffset + (group << paletteSize);
-		if (mosaic && x + count == 256) {
-			// A mosaic of one takes every pixel; the last one is kept.
-			u8 color = colors >> ((count - 1) * 8);
-			bg->mosaic.pixel.priority = priority;
-			bg->mosaic.pixel.palette = color ? palette + color : 0;
-			bg->mosaic.pixel.paletteGroup = group;
-		}
-		u32 base = group << 8 | priority << 16;
+		u8 palette = paletteOffset + (t.group << paletteSize);
+		u32 base = t.group << 8 | t.priority << 16;
 		if (x + 8 <= 256) {
 			// The first tile's may be fewer than eight: the next tile's go over the rest.
 			if (colors) {
@@ -2524,9 +2502,92 @@ static void bgLineBalanced(u32 n, bool opt) {
 		}
 		x += count;
 	}
-	if (!opt && !cached) {
+	if (!l->opt && !cached) {
 		cache->key = key;
 		cache->valid = true;
+	}
+	for (u32 x = 0; l->mosaic > 1 && x < 256; x += l->mosaic) {
+		for (u32 i = 1; i < l->mosaic && x + i < 256; ++i) {
+			out[x + i] = out[x];
+		}
+	}
+}
+
+// The lines left to draw, drawn: for whatever looks at linePixels on the CPU's thread.
+static void bgLinesReady(void) {
+	static struct RowCache caches[4];
+	for (u32 n = 0; n < 4; ++n) {
+		if (lineLeft[n]) {
+			bgLineDraw(&bgLines[n], &caches[n], linePixels[n]);
+			lineLeft[n] = false;
+		}
+	}
+}
+
+// Balanced mode: a whole line of a tiled background: what it leaves in the PPU for the next line, and
+// what its pixels are drawn from, later (what the tiles' shift registers and the mosaic are left with
+// isn't kept: no line is drawn in parts).
+static void bgLineBalanced(u32 n, bool opt) {
+	struct Background* bg = &ppu.bg[n];
+	lineWide[n] = false;
+	struct BgLine* l = &bgLines[n];
+	bool mosaic = bg->mosaic.enable;
+	l->vramWrites = vramWrites;
+	l->vpixel = VCOUNTER - (mosaic ? mosaicVoffset() : 0);
+	l->hscroll = bg->io.hoffset;
+	l->vscroll = bg->io.voffset;
+	l->scrolled = bg->pixelCounter;
+	l->screenAddress = bg->io.screenAddress;
+	l->tiledataAddress = bg->io.tiledataAddress;
+	l->id = bg->id;
+	l->mode = bg->io.mode;
+	l->bgMode = ppu.io.bgMode;
+	l->screenSize = bg->io.screenSize;
+	l->priority[0] = bg->io.priority[0];
+	l->priority[1] = bg->io.priority[1];
+	l->tileSize = bg->io.tileSize;
+	// Of no size, it takes the line's first pixel only.
+	l->mosaic = !mosaic ? 1 : ppu.mosaic.size ? ppu.mosaic.size : 256;
+	l->opt = opt;
+	if (opt) {
+		memcpy(l->optH, lineOptH, sizeof(l->optH));
+		memcpy(l->optV, lineOptV, sizeof(l->optV));
+	}
+	lineLeft[n] = true;
+	lineClear[n] = false;
+
+	u32 planes = 1u << l->mode;
+	u32 paletteOffset = l->bgMode == 0 ? l->id << 5 : 0;
+	u32 paletteSize = 2 << l->mode;
+	u32 scrolled = l->scrolled;
+	u32 fine;
+	struct RowTile t = bgTileAt(l, 32, &fine);
+	u32 address = bgTileAddress(l, &t, fine);
+	// The last tile's pixels past the screen's edge stay in its shift registers, as Exact leaves them
+	// (a background the next line's mode doesn't use shows them).
+	struct BgTile* tile = &bg->tiles[32];
+	tile->character = t.character;
+	tile->paletteGroup = t.group;
+	tile->priority = t.priority;
+	tile->hmirror = t.hmirror;
+	tile->vmirror = t.vmirror;
+	tile->address = address;
+	tile->palette = paletteOffset + (t.group << paletteSize);
+	const u16* spread = planeSpread[t.hmirror];
+	memset(tile->data, 0, sizeof(tile->data));
+	for (u32 index = 0; index < planes; ++index) {
+		u16 data = *vramAt(address + (index << 3));
+		tile->data[index] = (spread[data & 0xff] | spread[data >> 8] << 1) >> (scrolled * 2);
+	}
+	if (mosaic) {
+		// The last pixel the mosaic took is kept.
+		u32 at = 255 - 255 % l->mosaic + scrolled;
+		t = bgTileAt(l, at >> 3, &fine);
+		address = bgTileAddress(l, &t, fine);
+		u8 color = bgTileColors(planes, address, t.hmirror) >> ((at & 7) * 8);
+		bg->mosaic.pixel.priority = t.priority;
+		bg->mosaic.pixel.palette = color ? paletteOffset + (t.group << paletteSize) + color : 0;
+		bg->mosaic.pixel.paletteGroup = t.group;
 	}
 	for (u32 k = 0; k < 32; ++k) {
 		memset(bg->tiles[k].data, 0, sizeof(bg->tiles[k].data));
@@ -2538,7 +2599,10 @@ static void bgLineBalanced(u32 n, bool opt) {
 
 static void bgLineTiles(u32 n, bool fetch, bool opt) {
 	struct Background* bg = &ppu.bg[n];
+	bool clear = lineClear[n];
 	lineWide[n] = false;
+	lineLeft[n] = false;
+	lineClear[n] = false;
 	u32 mode = bg->io.mode;
 	u32 planes = 1u << mode;
 
@@ -2697,7 +2761,10 @@ static void bgLineTiles(u32 n, bool fetch, bool opt) {
 			empty = !(tile->data[0] | tile->data[1] | tile->data[2] | tile->data[3]);
 		}
 		if (empty) {
-			memset(linePixels[n], 0, sizeof(linePixels[n]));
+			if (!clear) {
+				memset(linePixels[n], 0, sizeof(linePixels[n]));
+			}
+			lineClear[n] = true;
 			const struct BgTile* taken = &bg->tiles[(bg->renderingIndex + ((bg->pixelCounter + lastTaken) >> 3)) & 127];
 			bg->mosaic.pixel.priority = taken->priority;
 			bg->mosaic.pixel.palette = 0;
@@ -2838,6 +2905,8 @@ static void bgLineTiles(u32 n, bool fetch, bool opt) {
 static void bgLineTilesWide(u32 n, bool fetch) {
 	struct Background* bg = &ppu.bg[n];
 	lineWide[n] = true;
+	lineLeft[n] = false;
+	lineClear[n] = false;
 	u32 mode = bg->io.mode;
 	u32 planes = 1u << mode;
 
@@ -2977,6 +3046,8 @@ static void bgLineTilesWide(u32 n, bool fetch) {
 static void bgLineWideBalanced(u32 n) {
 	struct Background* bg = &ppu.bg[n];
 	lineWide[n] = true;
+	lineLeft[n] = false;
+	lineClear[n] = false;
 	u32 mode = bg->io.mode;
 	u32 planes = 1u << mode;
 	u32 vpixel = VCOUNTER;
@@ -3091,6 +3162,8 @@ static void bgLineWideBalanced(u32 n) {
 static void bgLineMode7(u32 n) {
 	struct Background* bg = &ppu.bg[n];
 	lineWide[n] = false;
+	lineLeft[n] = false;
+	lineClear[n] = false;
 	bgBegin(bg);
 
 	s32 a = (s16) ppu.io.m7a;
@@ -3184,15 +3257,15 @@ static inline u16 blendWith(u32 x, u32 y, bool subtract, bool halve) {
 // back color): in steps each made for all the pixels, which the compiler does several of at a time.
 // mathFor is by priority; a sprite's pixels (priorities in sprite) have math only from palette 4 on.
 static void mathRun(u32* restrict line, const u32* restrict above, const u32* restrict below, u32 x, u32 end, const u8 mathFor[32],
-                    u32 sprite, bool shown, u32 fixed, bool blend, bool halve, bool subtract, u32 brightness) {
-	static u32 main[256], other[256], math[256], half[256];
+                    u32 sprite, bool shown, u32 fixed, bool blend, bool halve, bool subtract, u32 brightness, const u16* restrict cgram) {
+	u32 main[256], other[256], math[256], half[256];
 	u32 const count = end - x;
 	above += x;
 	below += x;
 	line += x * 2;
 	for (u32 i = 0; i < count; ++i) {
 		u32 a = above[i], p = a >> 16;
-		main[i] = shown ? ppu.cgram[a & 0xff] : 0;
+		main[i] = shown ? cgram[a & 0xff] : 0;
 		math[i] = 0u - (u32) (mathFor[p] & (~(sprite >> p) | ((a & 0xff) >= 192)) & 1);
 	}
 	// Half: with the sub screen only where it has a pixel, with the fixed color everywhere.
@@ -3200,7 +3273,7 @@ static void mathRun(u32* restrict line, const u32* restrict above, const u32* re
 	if (blend) {
 		for (u32 i = 0; i < count; ++i) {
 			u32 b = below[i];
-			other[i] = b >> 16 ? ppu.cgram[b & 0xff] : fixed;
+			other[i] = b >> 16 ? cgram[b & 0xff] : fixed;
 			half[i] = b >> 16 ? halves : 0;
 		}
 	} else {
@@ -3228,6 +3301,79 @@ static void mathRun(u32* restrict line, const u32* restrict above, const u32* re
 	}
 }
 
+// What composeDraw makes a line's pixels from: a whole line's layers and the registers it uses, on the CPU's
+// thread as they are in the PPU, or for the picture's thread as copies in the job.
+struct ComposeJob {
+	u32* line;
+	const u16* cgram;
+	const u32* main[4];  // each background's pixels, or NULL where it isn't on the screen
+	const u32* sub[4];
+	const u8* objPalette;
+	const u8* objPriority;
+	bool sprites, objAbove, objBelow;
+	struct WindowEffect effects[4];
+	u8 oneLeft, oneRight, twoLeft, twoRight;
+	u8 layerOf[32];       // which layer each priority is: 0-3 the backgrounds, 4 the sprites, 5 none
+	bool colorEnable[6];  // by layer
+	bool plain, direct, wide, shownBefore, blend, halve, subtract;
+	u32 fixed, brightness;
+	bool left[4];         // the backgrounds the thread draws from bg first
+	struct BgLine bg[4];
+	u32 pixels[8][256];
+	u16 colors[256];
+	u8 obj[2][256];
+};
+
+static void composeDraw(const struct ComposeJob* job);
+
+// The jobs of the picture's thread, which draws them in order.
+static struct ComposeJob composeJobs[FAST_PPU_JOBS];
+
+static u32* composeJobDraw(unsigned slot) {
+	static struct RowCache caches[4];
+	struct ComposeJob* job = &composeJobs[slot];
+	for (u32 n = 0; n < 4; ++n) {
+		if (job->left[n]) {
+			bgLineDraw(&job->bg[n], &caches[n], job->pixels[n]);
+		}
+	}
+	composeDraw(job);
+	return job->line;
+}
+
+// The job with its layers and colors copied, given to the picture's thread; false if there is none.
+static bool composeGive(const struct ComposeJob* from) {
+	int slot = fastPpuJobNext(composeJobDraw);
+	if (slot < 0) {
+		return false;
+	}
+	struct ComposeJob* job = &composeJobs[slot];
+	memcpy(job, from, offsetof(struct ComposeJob, left));
+	for (u32 n = 0; n < 4; ++n) {
+		job->left[n] = lineLeft[n] && (from->main[n] || from->sub[n]);
+		lineLeft[n] = false;
+		if (job->left[n]) {
+			job->bg[n] = bgLines[n];
+			job->main[n] = from->main[n] ? job->pixels[n] : NULL;
+			job->sub[n] = from->sub[n] ? job->pixels[n] : NULL;
+			continue;
+		}
+		if (from->main[n]) {
+			job->main[n] = memcpy(job->pixels[n], from->main[n], sizeof(job->pixels[n]));
+		}
+		if (from->sub[n]) {
+			job->sub[n] = from->sub[n] == from->main[n] ? job->pixels[n] : memcpy(job->pixels[4 + n], from->sub[n], sizeof(job->pixels[n]));
+		}
+	}
+	job->cgram = memcpy(job->colors, from->cgram, sizeof(job->colors));
+	if (from->sprites) {
+		job->objPalette = memcpy(job->obj[0], from->objPalette, sizeof(job->obj[0]));
+		job->objPriority = memcpy(job->obj[1], from->objPriority, sizeof(job->obj[1]));
+	}
+	fastPpuJobSubmit();
+	return true;
+}
+
 // Balanced mode: a whole line, 256 pixels wide, put together without what the line leaves for a
 // line drawn in parts. A pixel's priority (bits 16 and up) is a layer's alone in each mode, so the
 // winner on a screen is the largest value; false if two layers that are shown share one.
@@ -3244,7 +3390,7 @@ static bool composeBalanced(const struct WindowEffect effects[4], const u8* objP
 		skip[n] = !ppu.bg[n].io.aboveEnable && !ppu.bg[n].io.belowEnable;
 		if (!skip[n] && ppu.bg[n].io.mode == BG_INACTIVE) {
 			u32 any = 0;
-			for (u32 x = 0; x < 256; ++x) {
+			for (u32 x = 0; x < 256 && !lineClear[n]; ++x) {
 				any |= linePixels[n][x] | lineSub(n)[x];
 			}
 			skip[n] = !any;
@@ -3279,7 +3425,6 @@ static bool composeBalanced(const struct WindowEffect effects[4], const u8* objP
 	    (effects[0].belowColorEnable | effects[1].belowColorEnable | effects[2].belowColorEnable | effects[3].belowColorEnable)) {
 		return false;
 	}
-	bool shownBefore = ppu.dac.math.aboveColorEnable;
 
 	bool blank = ppu.io.displayDisable || (!ppu.io.overscan && VCOUNTER >= 225);
 	bool lineValid = ppu.dac.lineValid;
@@ -3294,142 +3439,46 @@ static bool composeBalanced(const struct WindowEffect effects[4], const u8* objP
 			}
 		}
 	} else {
-		// Which window effect each pixel has; one stretch when the windows change nothing.
-		static u8 select[256];
-		bool windows = memcmp(&effects[0], &effects[1], sizeof(effects[0])) || memcmp(&effects[0], &effects[2], sizeof(effects[0])) ||
-		               memcmp(&effects[0], &effects[3], sizeof(effects[0]));
-		if (windows) {
-			u32 oneLeft = ppu.window.oneLeft, oneRight = ppu.window.oneRight;
-			u32 twoLeft = ppu.window.twoLeft, twoRight = ppu.window.twoRight;
-			for (u32 x = 0; x < 256; ++x) {
-				select[x] = (x >= oneLeft && x <= oneRight) | (x >= twoLeft && x <= twoRight) << 1;
-			}
+		struct ComposeJob job;
+		job.line = line;
+		job.cgram = ppu.cgram;
+		for (u32 n = 0; n < 4; ++n) {
+			job.main[n] = !skip[n] && ppu.bg[n].io.aboveEnable ? linePixels[n] : NULL;
+			job.sub[n] = !skip[n] && ppu.bg[n].io.belowEnable ? lineSub(n) : NULL;
+			job.colorEnable[n] = ppu.dac.bgColorEnable[n];
 		}
+		job.colorEnable[4] = ppu.dac.objColorEnable;
+		job.colorEnable[5] = ppu.dac.backColorEnable;
+		job.objPalette = objPalette;
+		job.objPriority = objPriority;
 		// Sprites on the line at all.
-		bool sprites = false;
-		for (u32 x = 0; x < 256 && !sprites; x += 8) {
+		job.sprites = false;
+		for (u32 x = 0; x < 256 && !job.sprites; x += 8) {
 			u64 eight;
 			memcpy(&eight, &objPriority[x], 8);
-			sprites = eight != 0;
+			job.sprites = eight != 0;
 		}
-		static u32 objValue[256];
-		if (sprites) {
-			for (u32 x = 0; x < 256; ++x) {
-				// (Where there is no sprite, objPalette is what an earlier line left.)
-				objValue[x] = objPriority[x] ? (u32) objPriority[x] << 16 | objPalette[x] : 0;
-			}
-		}
-		static u32 above[256], below[256];
-		bool direct = directColorMode();
-		bool dacBlend = ppu.dac.blendMode, dacHalve = ppu.dac.colorHalve, subtract = ppu.dac.colorMode;
-		u32 fixed = fixedColor();
-		u32 backColor = ppu.cgram[0];
-		for (u32 x = 0; x < 256;) {
-			const struct WindowEffect* effect = &effects[windows ? select[x] : 0];
-			u32 end = x + 1;
-			if (!windows) {
-				end = 256;
-			}
-			while (end < 256 && select[end] == select[x]) {
-				++end;
-			}
-			for (u32 at = x; at < end; ++at) {
-				above[at] = 0;
-				below[at] = 0;
-			}
-			for (u32 n = 0; n < 4; ++n) {
-				if (skip[n]) {
-					continue;
-				}
-				if (ppu.bg[n].io.aboveEnable && !(effect->hideAbove >> n & 1)) {
-					const u32* pixels = linePixels[n];
-					for (u32 at = x; at < end; ++at) {
-						above[at] = pixels[at] > above[at] ? pixels[at] : above[at];
-					}
-				}
-				if (ppu.bg[n].io.belowEnable && !(effect->hideBelow >> n & 1)) {
-					const u32* pixels = lineSub(n);
-					for (u32 at = x; at < end; ++at) {
-						below[at] = pixels[at] > below[at] ? pixels[at] : below[at];
-					}
-				}
-			}
-			if (sprites && ppu.obj.io.aboveEnable && !(effect->hideAbove >> 4 & 1)) {
-				for (u32 at = x; at < end; ++at) {
-					above[at] = objValue[at] > above[at] ? objValue[at] : above[at];
-				}
-			}
-			if (sprites && ppu.obj.io.belowEnable && !(effect->hideBelow >> 4 & 1)) {
-				for (u32 at = x; at < end; ++at) {
-					below[at] = objValue[at] > below[at] ? objValue[at] : below[at];
-				}
-			}
-			bool windowAbove = effect->aboveColorEnable, windowBelow = effect->belowColorEnable;
-			bool mathFor[6];
-			for (u32 n = 0; n < 4; ++n) {
-				mathFor[n] = ppu.dac.bgColorEnable[n] && windowBelow;
-			}
-			mathFor[4] = ppu.dac.objColorEnable && windowBelow;
-			mathFor[5] = ppu.dac.backColorEnable && windowBelow;
-			if (wide) {
-				for (; x < end; ++x) {
-					u32 b = below[x], a = above[x];
-					u32 belowWinner = layerOf[b >> 16], aboveWinner = layerOf[a >> 16];
-					u32 belowPixel = belowWinner == 5 ? backColor : direct && belowWinner == 0 ? directColor(b, b >> 8) : ppu.cgram[b & 0xff];
-					u32 abovePixel = aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : ppu.cgram[a & 0xff];
-					line[x * 2] = brightness | (shownBefore ? belowPixel : 0);
-					line[x * 2 + 1] = brightness | (windowAbove ? abovePixel : 0);
-					shownBefore = windowAbove;
-				}
-				continue;
-			}
-			if (!(mathFor[0] | mathFor[1] | mathFor[2] | mathFor[3] | mathFor[4] | mathFor[5])) {
-				// No color math: the main screen's pixel, or black.
-				if (plain) {
-					for (; x < end; ++x) {
-						u32 color = brightness | (windowAbove ? ppu.cgram[above[x] & 0xff] : 0);
-						line[x * 2] = color;
-						line[x * 2 + 1] = color;
-					}
-					continue;
-				}
-				for (; x < end; ++x) {
-					u32 a = above[x];
-					u32 aboveWinner = layerOf[a >> 16];
-					u32 color = !windowAbove ? 0 : aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : ppu.cgram[a & 0xff];
-					line[x * 2] = brightness | color;
-					line[x * 2 + 1] = brightness | color;
-				}
-				continue;
-			}
-			if (plain) {
-				u8 mathOf[32];
-				u32 sprite = 0;
-				for (u32 p = 0; p < 32; ++p) {
-					mathOf[p] = mathFor[layerOf[p]];
-					sprite |= (u32) (layerOf[p] == 4) << p;
-				}
-				mathRun(line, above, below, x, end, mathOf, sprite, windowAbove, fixed, dacBlend, dacHalve, subtract, brightness);
-				x = end;
-				continue;
-			}
-			for (; x < end; ++x) {
-				u32 b = below[x], a = above[x];
-				u32 belowWinner = layerOf[b >> 16], aboveWinner = layerOf[a >> 16];
-				u32 belowPixel = belowWinner == 5 ? backColor : direct && belowWinner == 0 ? directColor(b, b >> 8) : ppu.cgram[b & 0xff];
-				u32 abovePixel = aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : ppu.cgram[a & 0xff];
-				bool math = mathFor[aboveWinner] && (aboveWinner != 4 || (a & 0xff) >= 192);
-				u32 color;
-				if (!math) {
-					color = windowAbove ? abovePixel : 0;
-				} else {
-					bool blend = dacBlend && belowWinner != 5;
-					bool halve = blend || !dacBlend ? dacHalve && windowAbove : false;
-					color = blendWith(windowAbove ? abovePixel : 0, blend ? belowPixel : fixed, subtract, halve);
-				}
-				line[x * 2] = brightness | color;
-				line[x * 2 + 1] = brightness | color;
-			}
+		job.objAbove = ppu.obj.io.aboveEnable;
+		job.objBelow = ppu.obj.io.belowEnable;
+		memcpy(job.effects, effects, sizeof(job.effects));
+		job.oneLeft = ppu.window.oneLeft;
+		job.oneRight = ppu.window.oneRight;
+		job.twoLeft = ppu.window.twoLeft;
+		job.twoRight = ppu.window.twoRight;
+		memcpy(job.layerOf, layerOf, sizeof(job.layerOf));
+		job.plain = plain;
+		job.direct = directColorMode();
+		job.wide = wide;
+		job.shownBefore = ppu.dac.math.aboveColorEnable;
+		job.blend = ppu.dac.blendMode;
+		job.halve = ppu.dac.colorHalve;
+		job.subtract = ppu.dac.colorMode;
+		job.fixed = fixedColor();
+		job.brightness = brightness;
+		// Not with layers left out by the options, which draws the line twice.
+		if (!(systemPictureThread && lineValid && !ppuHidden && composeGive(&job))) {
+			bgLinesReady();
+			composeDraw(&job);
 		}
 	}
 	ppu.obj.x += 256;
@@ -3440,6 +3489,140 @@ static bool composeBalanced(const struct WindowEffect effects[4], const u8* objP
 		}
 	}
 	return true;
+}
+
+// A line's pixels from its layers, on either thread: nothing here looks at the PPU.
+static void composeDraw(const struct ComposeJob* job) {
+	// Which window effect each pixel has; one stretch when the windows change nothing.
+	u8 select[256];
+	bool windows = memcmp(&job->effects[0], &job->effects[1], sizeof(job->effects[0])) || memcmp(&job->effects[0], &job->effects[2], sizeof(job->effects[0])) ||
+	               memcmp(&job->effects[0], &job->effects[3], sizeof(job->effects[0]));
+	if (windows) {
+		u32 oneLeft = job->oneLeft, oneRight = job->oneRight;
+		u32 twoLeft = job->twoLeft, twoRight = job->twoRight;
+		for (u32 x = 0; x < 256; ++x) {
+			select[x] = (x >= oneLeft && x <= oneRight) | (x >= twoLeft && x <= twoRight) << 1;
+		}
+	}
+	u32 objValue[256];
+	if (job->sprites) {
+		for (u32 x = 0; x < 256; ++x) {
+			// (Where there is no sprite, objPalette is what an earlier line left.)
+			objValue[x] = job->objPriority[x] ? (u32) job->objPriority[x] << 16 | job->objPalette[x] : 0;
+		}
+	}
+	u32 above[256], below[256];
+	const u8* layerOf = job->layerOf;
+	const u16* cgram = job->cgram;
+	u32* line = job->line;
+	bool direct = job->direct, shownBefore = job->shownBefore;
+	bool dacBlend = job->blend, dacHalve = job->halve, subtract = job->subtract;
+	u32 fixed = job->fixed, brightness = job->brightness;
+	u32 backColor = cgram[0];
+	for (u32 x = 0; x < 256;) {
+		const struct WindowEffect* effect = &job->effects[windows ? select[x] : 0];
+		u32 end = x + 1;
+		if (!windows) {
+			end = 256;
+		}
+		while (end < 256 && select[end] == select[x]) {
+			++end;
+		}
+		for (u32 at = x; at < end; ++at) {
+			above[at] = 0;
+			below[at] = 0;
+		}
+		for (u32 n = 0; n < 4; ++n) {
+			if (job->main[n] && !(effect->hideAbove >> n & 1)) {
+				const u32* pixels = job->main[n];
+				for (u32 at = x; at < end; ++at) {
+					above[at] = pixels[at] > above[at] ? pixels[at] : above[at];
+				}
+			}
+			if (job->sub[n] && !(effect->hideBelow >> n & 1)) {
+				const u32* pixels = job->sub[n];
+				for (u32 at = x; at < end; ++at) {
+					below[at] = pixels[at] > below[at] ? pixels[at] : below[at];
+				}
+			}
+		}
+		if (job->sprites && job->objAbove && !(effect->hideAbove >> 4 & 1)) {
+			for (u32 at = x; at < end; ++at) {
+				above[at] = objValue[at] > above[at] ? objValue[at] : above[at];
+			}
+		}
+		if (job->sprites && job->objBelow && !(effect->hideBelow >> 4 & 1)) {
+			for (u32 at = x; at < end; ++at) {
+				below[at] = objValue[at] > below[at] ? objValue[at] : below[at];
+			}
+		}
+		bool windowAbove = effect->aboveColorEnable, windowBelow = effect->belowColorEnable;
+		bool mathFor[6];
+		for (u32 n = 0; n < 4; ++n) {
+			mathFor[n] = job->colorEnable[n] && windowBelow;
+		}
+		mathFor[4] = job->colorEnable[4] && windowBelow;
+		mathFor[5] = job->colorEnable[5] && windowBelow;
+		if (job->wide) {
+			for (; x < end; ++x) {
+				u32 b = below[x], a = above[x];
+				u32 belowWinner = layerOf[b >> 16], aboveWinner = layerOf[a >> 16];
+				u32 belowPixel = belowWinner == 5 ? backColor : direct && belowWinner == 0 ? directColor(b, b >> 8) : cgram[b & 0xff];
+				u32 abovePixel = aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : cgram[a & 0xff];
+				line[x * 2] = brightness | (shownBefore ? belowPixel : 0);
+				line[x * 2 + 1] = brightness | (windowAbove ? abovePixel : 0);
+				shownBefore = windowAbove;
+			}
+			continue;
+		}
+		if (!(mathFor[0] | mathFor[1] | mathFor[2] | mathFor[3] | mathFor[4] | mathFor[5])) {
+			// No color math: the main screen's pixel, or black.
+			if (job->plain) {
+				for (; x < end; ++x) {
+					u32 color = brightness | (windowAbove ? cgram[above[x] & 0xff] : 0);
+					line[x * 2] = color;
+					line[x * 2 + 1] = color;
+				}
+				continue;
+			}
+			for (; x < end; ++x) {
+				u32 a = above[x];
+				u32 aboveWinner = layerOf[a >> 16];
+				u32 color = !windowAbove ? 0 : aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : cgram[a & 0xff];
+				line[x * 2] = brightness | color;
+				line[x * 2 + 1] = brightness | color;
+			}
+			continue;
+		}
+		if (job->plain) {
+			u8 mathOf[32];
+			u32 sprite = 0;
+			for (u32 p = 0; p < 32; ++p) {
+				mathOf[p] = mathFor[layerOf[p]];
+				sprite |= (u32) (layerOf[p] == 4) << p;
+			}
+			mathRun(line, above, below, x, end, mathOf, sprite, windowAbove, fixed, dacBlend, dacHalve, subtract, brightness, cgram);
+			x = end;
+			continue;
+		}
+		for (; x < end; ++x) {
+			u32 b = below[x], a = above[x];
+			u32 belowWinner = layerOf[b >> 16], aboveWinner = layerOf[a >> 16];
+			u32 belowPixel = belowWinner == 5 ? backColor : direct && belowWinner == 0 ? directColor(b, b >> 8) : cgram[b & 0xff];
+			u32 abovePixel = aboveWinner == 5 ? backColor : direct && aboveWinner == 0 ? directColor(a, a >> 8) : cgram[a & 0xff];
+			bool math = mathFor[aboveWinner] && (aboveWinner != 4 || (a & 0xff) >= 192);
+			u32 color;
+			if (!math) {
+				color = windowAbove ? abovePixel : 0;
+			} else {
+				bool blend = dacBlend && belowWinner != 5;
+				bool halve = blend || !dacBlend ? dacHalve && windowAbove : false;
+				color = blendWith(windowAbove ? abovePixel : 0, blend ? belowPixel : fixed, subtract, halve);
+			}
+			line[x * 2] = brightness | color;
+			line[x * 2 + 1] = brightness | color;
+		}
+	}
 }
 
 // A whole line put together, 256 pixels wide, as objRun, windowRunWith, dacBelow and dacAbove would
@@ -3818,6 +4001,7 @@ static void putComposed(const struct Composed* c) {
 
 static void composeWith(const struct WindowEffect effects[4], const u8* objPalette, const u8* objPriority, bool refreshed, bool wide) {
 	if (!(systemBalanced && composeBalanced(effects, objPalette, objPriority, wide))) {
+		bgLinesReady();
 		composeLine(effects, objPalette, objPriority, refreshed, wide);
 	}
 }
@@ -4160,7 +4344,7 @@ static void renderSpan(u32 start, u32 end) {
 		u32 n = order[i];
 		lined[n] = true;
 		bool shown = ppu.bg[n].io.aboveEnable || ppu.bg[n].io.belowEnable;
-		if (systemBalanced && whole && ppu.bg[n].io.mode <= BG_BPP8 && (!ppu.bg[n].mosaic.enable || ppu.mosaic.size == 1)) {
+		if (systemBalanced && whole && ppu.bg[n].io.mode <= BG_BPP8) {
 			if (shown) {
 				bgLineBalanced(n, opt);
 			}
@@ -4169,6 +4353,7 @@ static void renderSpan(u32 start, u32 end) {
 				bgLineOffsets();
 			}
 			lineWide[n] = false;
+			lineLeft[n] = false;
 		} else if (whole && ppu.bg[n].io.mode <= BG_BPP8) {
 			bgLineTiles(n, true, opt);
 		} else if (whole && opt && n == 2) {
@@ -4181,6 +4366,7 @@ static void renderSpan(u32 start, u32 end) {
 		} else if (systemBalanced && start == 0 && end == 1080 && draws && ppu.io.bgMode == 5 && !shown &&
 		           ppu.bg[n].io.mode == BG_INACTIVE) {
 			lineWide[n] = false;
+			lineLeft[n] = false;
 		} else if (start == 0 && end == 1080 && draws && ppu.io.bgMode == 5 && ppu.bg[n].io.mode != BG_MODE7) {
 			bgLineTilesWide(n, ppu.bg[n].io.mode <= BG_BPP8);
 		} else if (start == 0 && end == 1080 && draws && ppu.bg[n].io.mode == BG_MODE7) {
@@ -4239,6 +4425,7 @@ static void renderSpan(u32 start, u32 end) {
 		ppu.counter.hcounter = start;
 		return;
 	}
+	bgLinesReady();
 	for (u32 n = 0; n < 4; ++n) {
 		if (lined[n]) {
 			lineToSlots(n);
