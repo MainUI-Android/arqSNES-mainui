@@ -192,7 +192,7 @@ static void triggerIRQ(void) {
 }
 
 // The counters are in clocks; the registers count dots of four.
-// Fast mode: clock steps the counters can still move before the timer could raise its IRQ, as
+// Balanced and Fast: clock steps the counters can still move before the timer could raise its IRQ, as
 // countersRoom works it out (0: to be worked out again).
 static u64 timerRoom;
 
@@ -295,7 +295,7 @@ static u32 romAddressCPU(u32 address) {
 	return (u32) banks[block] << 20 | (address & 0x0fffff);
 }
 
-// Fast mode: the S-CPU reads the ROM straight from it, a page at a time, through the banks as they are.
+// Balanced and Fast: the S-CPU reads the ROM straight from it, a page at a time, through the banks as they are.
 static const u8* romPageCPU(u32 target) {
 	u32 address = romAddressCPU(target);
 	if ((address & 0x400000) && bsPresent()) {
@@ -304,14 +304,14 @@ static const u8* romPageCPU(u32 target) {
 	return &cart.rom[busMirror(address, cart.romSize)];
 }
 
-// Fast mode: where each megabyte the SA-1 reads the ROM in starts in it (~0 where it reads through
+// Balanced and Fast: where each megabyte the SA-1 reads the ROM in starts in it (~0 where it reads through
 // sa1ReadRomCPU): 0-3 for 00-3f,80-bf:8000-ffff, 4-7 for c0-ff.
 static u32 romBlocksSA1[8];
 
 // Blocks of an older generation are gone: the SA-1's ROM banks changed (see sa1Run's blocks).
 static u32 blockGeneration = 1;
 
-// Fast mode: the page of the ROM the SA-1 last fetched instruction bytes from (~0: none).
+// Balanced and Fast: the page of the ROM the SA-1 last fetched instruction bytes from (~0: none).
 static u32 fetchPage = ~0u;
 static const u8* fetchBytes;
 
@@ -373,7 +373,7 @@ static u8 romReadSA1(u32 address, u8 data) {
 	return sa1ReadRomCPU(address, data);
 }
 
-// Fast mode: the same straight from the ROM, but for the S-CPU's vectors' page and a memory pack.
+// Balanced and Fast: the same straight from the ROM, but for the S-CPU's vectors' page and a memory pack.
 static u8 romReadFastSA1(u32 address, u8 data) {
 	if ((address & 0x408000) == 0x008000) {
 		address = (address & 0x800000) >> 2 | (address & 0x3f0000) >> 1 | (address & 0x007fff);
@@ -409,7 +409,7 @@ static void syncFromCpu(void) {
 }
 
 // A frame starts knowing no loop, as a state loaded at a frame's end does.
-// Fast mode: a loop of INC abs or INC dp and a BRA back to it, on I-RAM or BW-RAM read as bytes, only
+// Balanced and Fast: a loop of INC abs or INC dp and a BRA back to it, on I-RAM or BW-RAM read as bytes, only
 // counts up: where its last turn began.
 static struct {
 	bool valid;
@@ -1258,8 +1258,8 @@ static inline __attribute__((always_inline)) bool fastSteps(u32 steps) {
 			sa1.status.hcounter += steps * 2;
 			return true;
 		}
-		// Fast mode with the H/V timer on: while it can't raise its IRQ, the counters move on at once.
-		if (systemFast && !sa1.io.hvselb) {
+		// With the H/V timer on: while it can't raise its IRQ, the counters move on at once.
+		if (!sa1.io.hvselb) {
 			if (timerRoom < steps) {
 				timerRoom = countersRoom();
 			}
@@ -1312,7 +1312,7 @@ static bool fastRead(void) {
 		if (!fastSteps(1 + romConflict())) {
 			return false;
 		}
-		R.dr = R.mdr = systemFast ? romReadFastSA1(R.ad, R.dr) : romReadSA1(R.ad, R.dr);
+		R.dr = R.mdr = systemBalanced ? romReadFastSA1(R.ad, R.dr) : romReadSA1(R.ad, R.dr);
 		return true;
 	}
 	if ((R.ad & 0x40e000) == 0x006000 || (R.ad & 0xe00000) == 0x400000 || (R.ad & 0xf00000) == 0x600000) {
@@ -1384,13 +1384,13 @@ static bool fastWrite(void) {
 }
 
 // How many clock steps the counters can move on before the timer could raise its IRQ (all of them
-// with the timer off; in Fast mode only, none with it on). In H/V mode a line is 682 steps, and the IRQ
+// with the timer off; in Exact mode none with it on). In H/V mode a line is 682 steps, and the IRQ
 // comes on the step that reaches its place; the linear timer isn't worked out.
 static u64 countersRoom(void) {
 	if (!sa1.io.hen && !sa1.io.ven) {
 		return ~0ull;
 	}
-	if (!systemFast) {
+	if (!systemBalanced) {
 		return 0;
 	}
 	const u64 line = 682, frame = (u64) sa1.status.scanlines * line, h = (u64) sa1.io.hcnt * 2;
@@ -1408,7 +1408,7 @@ static u64 countersRoom(void) {
 	return (at + frame - now - 1) % frame;
 }
 
-// Fast mode: the SA-1's accesses for the plain 65816 (sa1fast.c), each made at once as fastRead and
+// Balanced and Fast: the SA-1's accesses for the plain 65816 (sa1fast.c), each made at once as fastRead and
 // fastWrite make them; a DMA a write starts runs at once too.
 u8 sa1FastRead(u32 address) {
 	R.ad = address & 0xffffff;
@@ -1416,7 +1416,7 @@ u8 sa1FastRead(u32 address) {
 	return R.dr;
 }
 
-// Fast mode: an instruction's bytes from the ROM page they're in, as fastRead reads them (the S-CPU
+// Balanced and Fast: an instruction's bytes from the ROM page they're in, as fastRead reads them (the S-CPU
 // doesn't move while the SA-1 runs, so neither does romConflict). Pages that read otherwise (a memory
 // pack, the S-CPU's vectors) go the plain way.
 static bool fetchPageFind(u32 address) {
@@ -1458,11 +1458,16 @@ static struct {
 	const u32* watch;
 	u32 count;
 	u64 at;
+	// Balanced mode (sa1PollTurns): at is when the S-CPU's reads first see the write, so the start of its
+	// instruction is kept; or where the SA-1 stopped short of an instruction (stopped).
+	bool exact, stopped;
+	u64 start;
 } ahead;
 
 u64 sa1RunTo(u64 clock, const u32* watch, u32 count) {
 	u64 now = cpu.th.clock;
 	ahead.on = true;
+	ahead.exact = false;
 	ahead.watch = watch;
 	ahead.count = count;
 	ahead.at = ~0ull;
@@ -1503,7 +1508,12 @@ u32 sa1WatchCPU(u32 address) {
 
 static void aheadWrite(u32 address) {
 	// A register, or a BW-RAM bitmap, stops it at once.
-	bool stop = (address & 0x40fe00) == 0x002200;
+	bool stop = (address & 0x40fe00) == 0x002200, reg = stop;
+	if (stop && ahead.exact) {
+		// Those the S-CPU can see something of: its IRQ and status, and the character conversions.
+		u32 port = 0x2200 | (address & 0x1ff);
+		stop = port == 0x2209 || port == 0x2236 || port == 0x2237 || port == 0x2247 || port == 0x224f;
+	}
 	u32 byte = WATCH_NONE;
 	if ((address & 0x40f800) == 0x000000 || (address & 0x40f800) == 0x003000) {
 		byte = address & 0x7ff;
@@ -1524,8 +1534,95 @@ static void aheadWrite(u32 address) {
 		stop |= byte != WATCH_NONE && byte == ahead.watch[n];
 	}
 	if (stop && ahead.at == ~0ull) {
-		ahead.at = sa1.th.clock;
+		// An instruction's accesses to memory are made at once as it starts, a register's write after its step.
+		ahead.at = !ahead.exact ? sa1.th.clock : reg ? sa1.th.clock + sa1.th.scalar * 2 : ahead.start;
 	}
+}
+
+static u8 pollRead(const struct Sa1Poll* read) {
+	return busRead(read->address, read->mdr);
+}
+
+// Whether an S-CPU read of address is one sa1PollTurns can take: I-RAM, BW-RAM, the status.
+bool sa1PollReads(u32 address) {
+	return (address & 0x40fffe) == 0x2300 || sa1WatchCPU(address) != WATCH_NONE;
+}
+
+// Balanced mode: how many of turns turns the S-CPU can leave out of a loop that waits for the SA-1, whose
+// last turn made these reads. Each read brings the SA-1 up to it, and nothing else does; as they all
+// stall it alike, it runs to the last of them at once, or until it writes what they can see. A write
+// after a turn's first reads leaves those (hold of them) as they were in the turn that follows; an IRQ it
+// raised comes with the read after them (irqLater).
+u64 sa1PollTurns(const struct Sa1Poll* reads, u32 count, u64 turn, u64 turns, u32* hold, bool* irqLater) {
+	const bool asleep = sa1.io.sa1_rdyb || sa1.io.sa1_resb;
+	if (sa1.bwramDma || (sa1.state != MAIN && (!asleep || sa1.depth))) {
+		return 0;
+	}
+	const u64 now = cpu.th.clock;
+	const u32 mar = cpu.r.mar;
+	const bool irq = cpu.r.irq;
+	u32 watch[4], stalls = 0;
+	for (u32 k = 0; k < count; ++k) {
+		cpu.r.mar = reads[k].address;
+		u32 stall = romConflict() | iramConflict() << 1 | bwramConflict() << 2;
+		if (k && stall != stalls) {
+			cpu.r.mar = mar;
+			return 0;
+		}
+		stalls = stall;
+		watch[k] = sa1WatchCPU(reads[k].address);
+	}
+	// What is read now is read with the clock where the SA-1 was last brought to, so it stays there.
+	bool same = true;
+	cpu.th.clock = 0;
+	for (u32 k = 0; k < count; ++k) {
+		same &= pollRead(&reads[k]) == reads[k].data;
+	}
+	u64 done = 0;
+	ahead.on = ahead.exact = true;
+	ahead.watch = watch;
+	ahead.count = count;
+	while (same && done < turns) {
+		ahead.at = ~0ull;
+		ahead.stopped = false;
+		cpu.th.clock = reads[count - 1].at + turn * turns;
+		if (sa1.th.clock < cpu.th.clock) {
+			sa1Run();
+		}
+		if (ahead.at == ~0ull) {
+			done = turns;
+			break;
+		}
+		// The first read that sees it.
+		u32 k = 0;
+		while (done < turns && reads[k].at + turn * (done + 1) < ahead.at) {
+			if (k + 1 == count) {
+				u64 whole = (ahead.at - reads[k].at - 1) / turn;
+				done = whole > done ? whole : done + 1;
+				done = done < turns ? done : turns;
+				k = 0;
+			} else {
+				++k;
+			}
+		}
+		if (ahead.stopped) {
+			break;
+		}
+		cpu.th.clock = 0;
+		for (u32 n = 0; n < count; ++n) {
+			same &= pollRead(&reads[n]) == reads[n].data;
+		}
+		if (!same || cpu.r.irq != irq) {
+			*hold = k;
+			*irqLater = cpu.r.irq != irq;
+			cpu.r.irq = irq;
+			break;
+		}
+	}
+	ahead.on = ahead.exact = false;
+	cpu.th.clock = now;
+	cpu.r.mar = mar;
+	return done;
 }
 
 u32 sa1FastWrite(u32 address, u8 data) {
@@ -1656,10 +1753,10 @@ static bool countersSkip(u64 steps) {
 	return true;
 }
 
-// Fast mode: an SA-1 that waits for an interrupt or sleeps, with its H/V timer off and no interrupt
+// Balanced and Fast: an SA-1 that waits for an interrupt or sleeps, with its H/V timer off and no interrupt
 // to find, stays so until the S-CPU runs again: the steps that end by the S-CPU's clock, taken in one.
 static void idleSkip(void) {
-	if (!systemFast || (sa1.io.hen | sa1.io.ven) || (sa1.io.sa1_nmi && !sa1.io.sa1_nmicl)) {
+	if (!systemBalanced || (sa1.io.hen | sa1.io.ven) || (sa1.io.sa1_nmi && !sa1.io.sa1_nmicl)) {
 		return;
 	}
 	if (R.wai && !R.i &&
@@ -1677,7 +1774,7 @@ static void idleSkip(void) {
 	}
 }
 
-// Fast mode: runs of the SA-1's instructions from the ROM, decoded once and kept, each with its bytes
+// Balanced and Fast: runs of the SA-1's instructions from the ROM, decoded once and kept, each with its bytes
 // and the steps its fetches take (one each, and one more while the S-CPU's last access was to the ROM,
 // which can't change while the SA-1 runs). An instruction's fetches all come before its other accesses,
 // so its steps are taken at once, and it then runs through the plain 65816 from the kept bytes
@@ -1804,11 +1901,41 @@ static struct Block* blockFind(void) {
 	return blockMake(b, key, false);
 }
 
+// Balanced mode stops part way through an instruction in two places: before a write to a register that
+// ends past the S-CPU's clock, and in a DMA such a write starts. Whether a DMA could start:
+static inline bool dmaCanStop(void) {
+	return !systemFast && sa1.io.dmaen && !sa1.io.cden;
+}
+
+// More clock steps than an instruction takes.
+enum { INSTRUCTION_STEPS = 48 };
+
+// The instructions that write, a bit each: stores, read-modify-writes, block moves, pushes and calls.
+static const u32 opWrites[8] = {
+	0x50505955, 0x40404045, 0x44504950, 0x40504054, 0xf2fef8fa, 0x00000000, 0x44504040, 0x50504040,
+};
+
+// Balanced mode: whether the instruction at PC can go at once, as nothing in it could stop.
+static bool instructionAtOnce(void) {
+	if (!dmaCanStop() && sa1.th.clock + sa1.th.scalar * 2 * INSTRUCTION_STEPS <= cpu.th.clock) {
+		return true;
+	}
+	u8 op;
+	if (pcInRom()) {
+		op = romReadFastSA1(PC.d, 0);
+	} else if ((PC.d & 0x40f800) == 0x000000 || (PC.d & 0x40f800) == 0x003000) {
+		op = iramRead(PC.d);
+	} else {
+		return false;
+	}
+	return !(opWrites[op >> 5] >> (op & 31) & 1);
+}
+
 // Whether a block can go on: nothing sa1Run sees to between instructions, the timer off, and nothing
 // lastCycle would raise an interrupt for.
 static inline bool blockGoOn(void) {
 	if ((ahead.on && ahead.at != ~0ull) || R.wai || R.stp || sa1.io.sa1_rdyb || sa1.io.sa1_resb ||
-	    sa1.status.interruptPending || (sa1.io.hen | sa1.io.ven) || sa1.io.hvselb) {
+	    sa1.status.interruptPending || (sa1.io.hen | sa1.io.ven) || sa1.io.hvselb || dmaCanStop()) {
 		return false;
 	}
 	if (sa1.io.sa1_nmi && !sa1.io.sa1_nmicl) {
@@ -1822,7 +1949,7 @@ static inline bool blockGoOn(void) {
 
 // The instructions of the block at PC, as sa1Run would run them one by one: false if there is none.
 static bool blockRun(void) {
-	if (sa1.io.hen | sa1.io.ven) {
+	if ((sa1.io.hen | sa1.io.ven) || dmaCanStop()) {
 		return false;
 	}
 #ifdef SA1_JIT
@@ -1844,7 +1971,7 @@ static bool blockRun(void) {
 		if (n) {
 			// What sa1Run looks at between instructions; the PC only moves on in a block.
 			if (cpu.th.clock < sa1.th.clock || (ahead.on && ahead.at != ~0ull) || R.wai || R.stp || sa1.io.sa1_rdyb ||
-			    sa1.io.sa1_resb || sa1.status.interruptPending || (sa1.io.hen | sa1.io.ven) || PC.d != o->pc) {
+			    sa1.io.sa1_resb || sa1.status.interruptPending || (sa1.io.hen | sa1.io.ven) || dmaCanStop() || PC.d != o->pc) {
 				return true;
 			}
 			loop.last = PC.d;
@@ -1860,6 +1987,7 @@ void sa1Run(void) {
 	// S-CPU wrote what the SA-1 sees; only the stalls its accesses cause the SA-1 can change.
 	if (!systemFast) {
 		loop.valid = false;
+		counting.valid = false;
 	}
 dispatch:
 	switch (sa1.state) {
@@ -1874,6 +2002,12 @@ dispatch:
 		if (R.wai || R.stp || sa1.io.sa1_rdyb || sa1.io.sa1_resb || sa1.status.interruptPending) {
 			loop.valid = false;
 			counting.valid = false;
+		}
+		// An interrupt's pushes aren't watched.
+		if (ahead.exact && sa1.status.interruptPending) {
+			ahead.at = sa1.th.clock;
+			ahead.stopped = true;
+			return;
 		}
 		// A waiting SA-1 idles until an interrupt is looked for and found, then idles once more: a step
 		// at a time, so that Balanced mode, which stops only here, can leave it for the S-CPU.
@@ -1915,7 +2049,7 @@ dispatch:
 		}
 		if (PC.d <= loop.last) {
 			// A jump back.
-			if (systemFast) {
+			if (systemBalanced && !ahead.exact) {
 				countingSkip();
 			}
 			loop.waiting = loop.valid && PC.d == loop.pc && !memcmp(&R, &loop.r, sizeof(R));
@@ -1941,6 +2075,33 @@ dispatch:
 				sa1FastInstruction();
 			}
 			goto main;
+		}
+		// Balanced mode: the same, where nothing could stop part way; a block ends that much before the
+		// S-CPU's clock.
+		if (ahead.exact) {
+			if (!instructionAtOnce()) {
+				ahead.at = sa1.th.clock;
+				ahead.stopped = true;
+				return;
+			}
+			ahead.start = sa1.th.clock;
+			sa1FastInstruction();
+			goto main;
+		}
+		if (systemBalanced) {
+			u64 room = sa1.th.scalar * 2 * INSTRUCTION_STEPS;
+			if (sa1.th.clock + room <= cpu.th.clock) {
+				cpu.th.clock -= room;
+				bool ran = blockRun();
+				cpu.th.clock += room;
+				if (ran) {
+					goto main;
+				}
+			}
+			if (instructionAtOnce()) {
+				sa1FastInstruction();
+				goto main;
+			}
 		}
 		FETCH(R.op);
 		sa1.state = R.op;

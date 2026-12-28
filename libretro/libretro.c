@@ -1211,7 +1211,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { NULL, NULL } }, "Off" },
 #if defined(__x86_64__) || defined(__aarch64__)
 	{ "arq_snes_sa1_recompiler", "SA-1 Recompiler", NULL,
-		"Fast mode runs the SA-1's busiest code as host code: same results, usually faster. Off runs it the "
+		"Fast and Balanced run the SA-1's busiest code as host code: same results, usually faster. Off runs it the "
 		"plain way.",
 		NULL, "system_performance", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
 #endif
@@ -1414,7 +1414,7 @@ static bool showOptions(void) {
 	} shown[] = {
 		{ "arq_snes_threads", !optionIs(environment, "arq_snes_mode", "Exact") },
 		{ "arq_snes_frame_skip", !optionIs(environment, "arq_snes_mode", "Balanced") && !optionIs(environment, "arq_snes_mode", "Exact") },
-		{ "arq_snes_sa1_recompiler", !optionIs(environment, "arq_snes_mode", "Balanced") && !optionIs(environment, "arq_snes_mode", "Exact") },
+		{ "arq_snes_sa1_recompiler", !optionIs(environment, "arq_snes_mode", "Exact") },
 		{ "arq_snes_sgb_recompiler", (!loaded || cart.icd) && sgbHasRecompiler() },
 		{ "arq_snes_hd_mode7", !optionIs(environment, "arq_snes_mode", "Exact") && optionIs(environment, "arq_snes_filter", "Off") },
 		{ "arq_snes_hd_scales", !optionIs(environment, "arq_snes_mode", "Exact") && optionIs(environment, "arq_snes_filter", "Off") },
@@ -1587,7 +1587,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqSNES";
-	info->library_version = "1.3";
+	info->library_version = "1.4";
 	info->valid_extensions = "sfc|smc|bs|st|gb|gbc";
 	info->need_fullpath = false;
 	info->block_extract = false;
