@@ -78,9 +78,14 @@ extern struct System sys;
 // What a thread of its own writes all the time, on cache lines of its own: a write by another thread to
 // what shared a line with it would take the line from that thread each time. The struct keeps its size,
 // which saved states have.
+#ifdef __APPLE__
+// (Mach-O has no aliases for the name to be one into the padded struct: it starts a line, of 128 bytes.)
+#define ON_OWN_LINES(type, name) __attribute__((aligned(128))) type name
+#else
 #define ON_OWN_LINES(type, name) \
 	_Alignas(64) union { type state; u8 lines[(sizeof(type) + 63) / 64 * 64]; } name##Lines; \
 	extern type name __attribute__((alias(#name "Lines")))
+#endif
 // RAM and registers start at 0 at power on, as on ares's no-entropy setting, not ares's usual
 // stripes; some unlicensed games and betas read memory they never wrote.
 extern bool systemClearPowerOn;
@@ -108,6 +113,8 @@ extern u8 ppuWide;
 extern bool ppuWideAll, ppuWideSprites;
 // Widescreen: the canvas rows the S-PPU drew, whose sides alone are the line renderer's.
 extern bool ppuWideSides[];
+// The canvas rows with a hires mode's pixels, black or not: the picture is twice as wide for them.
+extern bool ppuRowHires[];
 extern u8 ppuHidden;
 // Fast mode's sound, and its lines, on threads of their own: the same output, on other cores.
 extern bool systemSoundThread;
@@ -519,6 +526,10 @@ extern const u8* busDirectPages[0x10000];
 // Cheat codes (Game Genie, Pro Action Replay, "address:value"), joined by '+'; false if none was one.
 bool cheatAdd(const char* text);
 void cheatReset(void);
+// The most codes that can be on at once (the longest public list has about 10,000), and whether some were
+// left out for want of room since the last cheatReset.
+enum { CHEATS_MAX = 16384 };
+bool cheatsLeftOut(void);
 // A read of a page with a code that gives a value for reads, the pages hooked to it on the bus again
 // once it is rebuilt, and the work RAM codes written as a frame begins.
 u8 cheatRead(u32 address, u8 data);
@@ -527,6 +538,10 @@ void cheatFrame(void);
 // A page read through the cheats, and all pages back as they were.
 void busCheat(u32 page);
 void busCheatsOff(void);
+// The page's own reader at an address, and what it is given.
+BusReader busReaderAt(u32 address, u32* target);
+// The SA-1's banks changed: the codes for its ROM go to where their addresses are now.
+void cheatRomMoved(void);
 void busWrite(u32 address, u8 data);
 u32 busMirrorOver(u32 address, u32 size);
 // An address in a memory of size bytes; one past its end is mirrored down as the hardware's
@@ -1133,6 +1148,9 @@ void sa1Run(void);
 u8 sa1ReadIOCPU(u32 address, u8 data);
 void sa1WriteIOCPU(u32 address, u8 data);
 u8 sa1ReadRomCPU(u32 address, u8 data);
+// Where in the ROM the S-CPU reads what sa1ReadRomCPU is given (~0: a memory pack), and its bytes changed.
+u32 sa1RomPlace(u32 target);
+void sa1RomChanged(void);
 void sa1WriteRomCPU(u32 address, u8 data);
 u8 sa1ReadBwramCPU(u32 address, u8 data);
 void sa1WriteBwramCPU(u32 address, u8 data);
@@ -1220,6 +1238,8 @@ void gsuStop(void);
 u8 gsuReadIO(u32 address, u8 data);
 void gsuWriteIO(u32 address, u8 data);
 u8 gsuReadRomCPU(u32 address, u8 data);
+// The ROM's bytes changed.
+void gsuRomChanged(void);
 void gsuWriteRomCPU(u32 address, u8 data);
 u8 gsuReadRamCPU(u32 address, u8 data);
 // The RAM as gsuReadRamCPU reads it, NULL while the GSU has it.

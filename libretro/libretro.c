@@ -420,6 +420,8 @@ static bool gpuPicture;
 // picture shown counts, as on a TV: what was kept is no part of the machine or its states.
 static u16 fieldRows[OUTPUT_HEIGHT / 2][OUTPUT_WIDTH];
 static bool fieldWide[OUTPUT_HEIGHT / 2];
+// Whether the field kept had a row in a hires mode.
+static bool fieldHires;
 static struct {
 	bool given, gpu, field;
 	u32 y, height, frame;
@@ -450,6 +452,15 @@ static void fillFields(bool follows, u32 height) {
 		memcpy(fieldRows[row / 2], &output[drawn * OUTPUT_WIDTH], (rowWide[drawn] ? OUTPUT_WIDTH : OUTPUT_WIDTH / 2) * sizeof(u16));
 		fieldWide[row / 2] = rowWide[drawn];
 	}
+}
+
+// Whether any of the canvas's rows drawn this frame was in a hires mode.
+static bool rowsHires(u32 y, u32 height, bool interlace) {
+	bool hires = false;
+	for (u32 row = y; row < y + height && row < CANVAS_HEIGHT; ++row) {
+		hires |= ppuRowHires[row] && !(interlace && (row & 1) != ppu.counter.field);
+	}
+	return hires;
 }
 
 static void makePicture(const u32* canvas);
@@ -499,8 +510,8 @@ static void makePicture(const u32* canvas) {
 	gpuPicture = gpuLines() && canvas == ppuCanvas;
 	if (gpuPicture) {
 		bool follows = fieldFollows(true, y, h);
-		outputWidth = gpuCanvasFrame(canvas, CANVAS_WIDTH, x, y, h, interlace ? ppu.counter.field : -1, follows, hiresBlend,
-		                             (const uint16_t(*)[32]) channel);
+		outputWidth = gpuCanvasFrame(canvas, CANVAS_WIDTH, x, y, h, interlace ? ppu.counter.field : -1, rowsHires(y, h, interlace), follows,
+		                             hiresBlend, (const uint16_t(*)[32]) channel);
 		outputHeight = h;
 		framePicture = NULL;
 		framePitch = OUTPUT_WIDTH;
@@ -541,13 +552,21 @@ static void makePicture(const u32* canvas) {
 	if (interlace) {
 		fillFields(follows, h);
 	}
-	bool wide = false;
+	// As wide for a hires mode's rows whose pixel pairs are all alike, as in a fade to black: the GPU's picture
+	// is too, which looks at the modes alone.
+	bool hires = rowsHires(y, h, interlace), wide = false;
+	if (interlace) {
+		bool before = follows && fieldHires;
+		fieldHires = hires;
+		hires |= before;
+	}
 	for (u32 row = 0; row < h; ++row) {
 		if (rowWide[row] && hiresBlend != BLEND_OFF) {
 			blendRow(&output[row * OUTPUT_WIDTH]);
 		}
-		wide |= rowWide[row] && hiresBlend != BLEND_MERGE;
+		wide |= rowWide[row];
 	}
+	wide = (wide || hires) && hiresBlend != BLEND_MERGE;
 	if (wide) {
 		for (u32 row = 0; row < h; ++row) {
 			u16* to = &output[row * OUTPUT_WIDTH];
@@ -1587,7 +1606,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqSNES";
-	info->library_version = "1.4";
+	info->library_version = "1.5.1";
 	info->valid_extensions = "sfc|smc|bs|st|gb|gbc";
 	info->need_fullpath = false;
 	info->block_extract = false;
@@ -2028,7 +2047,14 @@ void retro_cheat_reset(void) {
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	(void) index;
 	if (enabled && code) {
+		bool told = cheatsLeftOut();
 		cheatAdd(code);
+		if (cheatsLeftOut() && !told) {
+			char text[96];
+			snprintf(text, sizeof(text), "Too many cheats are on: only the first %d codes work", CHEATS_MAX);
+			struct retro_message message = { text, 300 };
+			environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+		}
 	}
 }
 
@@ -2411,6 +2437,8 @@ bool retro_load_game(const struct retro_game_info* info) {
 	// The Super Game Boy's Game Boy starts as the option has it, generating no code when it's Off.
 	sgbSetRecompiler(optionIs(environment, "arq_snes_sgb_recompiler", "On"));
 
+	// Its codes come off before the game they changed goes.
+	cheatReset();
 	free(game);
 	size_t size = info->size;
 	// A memory pack goes in the BS-X cartridge's slot, a Sufami Turbo cartridge in the base's slot A.

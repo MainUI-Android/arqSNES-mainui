@@ -4,28 +4,114 @@
 #include "snes.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // Cheat codes, as the cartridges that held them worked: a Game Genie code gives a value for a read
 // of its address (a cartridge address, in either half of the banks), and a Pro Action Replay code
 // writes its value to the work RAM, or to the SA-1's BW-RAM or I-RAM, as each frame begins (anywhere
-// else, it gives the value for reads as a Game Genie code does). "address:value" and "address=value"
+// else, it gives the value for reads as a Game Genie code does). The SA-1 and the Super FX read their
+// cartridge's ROM without the S-CPU's bus, where no such cartridge could change it: a code for that ROM
+// changes its byte instead, as the codes made for emulators expect. "address:value" and "address=value"
 // are taken as Pro Action Replay codes, and several codes can be joined by '+'.
-
-enum { CHEATS_MAX = 256 };
 
 struct Cheat {
 	u32 address;
 	u8 value;
 	bool everyFrame;
+	bool inRom;
+	// The next code on the same page, plus one.
+	u16 next;
 };
 
 static struct Cheat cheats[CHEATS_MAX];
 static int cheatCount;
+// A code found the list full.
+static bool leftOut;
+
+// The codes that give a value for reads, by the page they are on (in either half of the banks): its first
+// and last, plus one, so a read looks only at its own page's.
+static struct {
+	u16 first, last;
+} onPage[0x8000];
+
+// The ROM's bytes changed by codes, as they were.
+static struct {
+	u32 place;
+	u8 was;
+} patched[CHEATS_MAX];
+static int patchedCount;
+
+// The ROM is the frontend's copy (retro_load_game), so it can be written.
+static u8* romBytes(void) {
+	return (u8*) cart.rom;
+}
+
+static void romRestore(void) {
+	while (patchedCount) {
+		--patchedCount;
+		romBytes()[patched[patchedCount].place] = patched[patchedCount].was;
+	}
+}
+
+// Whether an address is in ROM an SA-1 or a Super FX reads too, and where: ~0 while nothing of it is there.
+static bool sharedRom(u32 address, u32* place) {
+	BusReader reader = busReaderAt(address, place);
+	if (cart.sa1 && reader == sa1ReadRomCPU) {
+		*place = sa1RomPlace(*place);
+		return true;
+	}
+	return reader == gsuReadRomCPU;
+}
+
+static void romPatch(const struct Cheat* c) {
+	u32 place;
+	if (!sharedRom(c->address, &place) || place >= cart.romSize || patchedCount == CHEATS_MAX) {
+		return;
+	}
+	for (int i = 0; i < patchedCount; ++i) {
+		if (patched[i].place == place) {
+			return;
+		}
+	}
+	patched[patchedCount].place = place;
+	patched[patchedCount++].was = romBytes()[place];
+	romBytes()[place] = c->value;
+}
+
+// What was compiled from the ROM is made again.
+static void romChanged(void) {
+	if (cart.sa1) {
+		sa1RomChanged();
+	} else {
+		gsuRomChanged();
+	}
+}
+
+void cheatRomMoved(void) {
+	romRestore();
+	for (int i = 0; i < cheatCount; ++i) {
+		if (cheats[i].inRom) {
+			romPatch(&cheats[i]);
+		}
+	}
+}
+
+bool cheatsLeftOut(void) {
+	return leftOut;
+}
 
 void cheatReset(void) {
+	if (patchedCount) {
+		romRestore();
+		romChanged();
+	}
+	if (cheatCount) {
+		memset(onPage, 0, sizeof(onPage));
+	}
 	cheatCount = 0;
+	leftOut = false;
 	busCheatsOff();
 }
 
@@ -81,12 +167,25 @@ static bool sa1Iram(u32 address) {
 
 static void add(u32 address, u8 value, bool actionReplay) {
 	if (cheatCount == CHEATS_MAX) {
+		leftOut = true;
 		return;
 	}
 	address &= 0xffffff;
 	bool everyFrame = actionReplay && (workRam(address) || sa1Bwram(address) || sa1Iram(address));
-	cheats[cheatCount++] = (struct Cheat) { address, value, everyFrame };
-	if (!everyFrame) {
+	u32 place;
+	bool inRom = !everyFrame && sharedRom(address, &place);
+	cheats[cheatCount++] = (struct Cheat) { address, value, everyFrame, inRom, 0 };
+	if (inRom) {
+		romPatch(&cheats[cheatCount - 1]);
+		romChanged();
+	} else if (!everyFrame) {
+		u32 page = address >> 8 & 0x7fff;
+		if (onPage[page].last) {
+			cheats[onPage[page].last - 1].next = (u16) cheatCount;
+		} else {
+			onPage[page].first = (u16) cheatCount;
+		}
+		onPage[page].last = (u16) cheatCount;
 		// A cartridge address reads the same in either half of the banks.
 		busCheat(address >> 8);
 		busCheat((address ^ 0x800000) >> 8);
@@ -95,7 +194,7 @@ static void add(u32 address, u8 value, bool actionReplay) {
 
 void cheatHook(void) {
 	for (int i = 0; i < cheatCount; ++i) {
-		if (!cheats[i].everyFrame) {
+		if (!cheats[i].everyFrame && !cheats[i].inRom) {
 			busCheat(cheats[i].address >> 8);
 			busCheat((cheats[i].address ^ 0x800000) >> 8);
 		}
@@ -131,30 +230,76 @@ static bool addCode(const char* code) {
 	return false;
 }
 
+static bool allOf(const char* text, size_t length, const char* digits) {
+	return strlen(text) == length && strspn(text, digits) == length;
+}
+
+static bool isHex(const char* text, size_t length) {
+	return allOf(text, length, "0123456789ABCDEFabcdef");
+}
+
+// Codes lists carry in a form of their own: a code split by '+' where its dash or nothing belongs ("DFC3+170F",
+// "7F4568+80"), which is two parts, and a Pro Action Replay code for the ROM without the zeros it starts with
+// ("1803104"). Puts the code in whole, and returns how many parts it took, 0 if it's none of these.
+static int oddCode(const char* part, const char* next, char whole[32]) {
+	if (isHex(part, 4) && next && isHex(next, 4)) {
+		snprintf(whole, 32, "%s-%s", part, next);
+		return 2;
+	}
+	if (isHex(part, 6) && next && isHex(next, 2)) {
+		snprintf(whole, 32, "%s%s", part, next);
+		return 2;
+	}
+	u32 number;
+	int length = (int) strlen(part);
+	// Not a work RAM address with digits missing.
+	if ((isHex(part, 6) || isHex(part, 7)) && strncmp(part, "7E", 2) && strncmp(part, "7F", 2) && strncmp(part, "7e", 2) &&
+	    strncmp(part, "7f", 2) && hexNumber(part, length, &number) && (number >> 8 & 0x8000)) {
+		snprintf(whole, 32, "%08X", (unsigned) number);
+		return 1;
+	}
+	return 0;
+}
+
+// The next part of a list joined by '+', spaces taken out; false at its end.
+static bool nextPart(const char** text, char part[32]) {
+	const char* p = *text;
+	size_t n = 0;
+	if (!*p) {
+		return false;
+	}
+	for (; *p && *p != '+'; ++p) {
+		if (*p != ' ' && *p != '\t' && n < 31) {
+			part[n++] = *p;
+		}
+	}
+	part[n] = 0;
+	*text = *p ? p + 1 : p;
+	return true;
+}
+
 bool cheatAdd(const char* text) {
 	bool any = false;
-	char code[32];
-	size_t n = 0;
-	for (const char* p = text;; ++p) {
-		if (*p == '+' || *p == 0) {
-			code[n] = 0;
-			any |= n && addCode(code);
-			n = 0;
-			if (!*p) {
-				break;
-			}
-		} else if (*p != ' ' && *p != '\t' && n < sizeof(code) - 1) {
-			code[n++] = *p;
+	char part[32], next[32], whole[32];
+	while (nextPart(&text, part)) {
+		if (addCode(part)) {
+			any = true;
+			continue;
+		}
+		const char* after = text;
+		int parts = oddCode(part, nextPart(&after, next) ? next : NULL, whole);
+		if (parts && addCode(whole)) {
+			any = true;
+			text = parts == 2 ? after : text;
 		}
 	}
 	return any;
 }
 
 u8 cheatRead(u32 address, u8 data) {
-	for (int i = 0; i < cheatCount; ++i) {
-		const struct Cheat* c = &cheats[i];
-		if (!c->everyFrame && (c->address == address || (c->address ^ 0x800000) == address)) {
-			return c->value;
+	for (u32 n = onPage[address >> 8 & 0x7fff].first; n; n = cheats[n - 1].next) {
+		if (!((cheats[n - 1].address ^ address) & 0x7fffff)) {
+			return cheats[n - 1].value;
 		}
 	}
 	return data;

@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.13)
 project(arqSNES C)
 
+# A Mac builds for the other kind of Mac too: the processor asked for, not this one's (one at a time)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+	set(CMAKE_SYSTEM_PROCESSOR ${CMAKE_OSX_ARCHITECTURES})
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -16,6 +21,11 @@ if(ARQ_SNES_IPO AND ARQ_SNES_LTO)
 endif()
 # -fno-common: GCC before 10 would make globals common symbols, which src/dsp.c's alias can't name
 add_compile_options(-O3 -Wall -Wextra -Wno-unused-parameter -fwrapv -fno-common)
+# On a small in-order ARM core, where a function or a loop starts within a cache line changes how fast it runs. Without
+# link-time optimization a change anywhere moved it, and made an SA-1 game's frames up to 4% slower; with it, not.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm)" AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+	add_compile_options(-falign-functions=64 -falign-loops=32)
+endif()
 
 # Arqulators, from the arqulators submodule (git submodule update --init): the Super Game Boy's Game Boy
 # (arqGB, arqGBA's Game Boy core), the composite filter and the libretro core's helpers, gfx and the app.
@@ -128,7 +138,10 @@ add_library(arq_snes_libretro SHARED libretro/libretro.c)
 target_include_directories(arq_snes_libretro PRIVATE src)
 target_link_libraries(arq_snes_libretro arq_snes arqulators-libretro arqulators-zip m)
 set_target_properties(arq_snes_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
-if(NOT APPLE AND NOT WIN32)
+if(APPLE)
+	# Apple's linker has no version script; it exports by name and refuses undefined names by itself
+	target_link_options(arq_snes_libretro PRIVATE -Wl,-exported_symbol,_retro_*)
+elseif(NOT WIN32)
 	target_link_options(arq_snes_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 endif()
 # Renderer set to OpenGL or Vulkan (libretro/gpu.c) draws Fast mode's lines on the frontend's GPU and hands
