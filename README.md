@@ -11,10 +11,11 @@ the others, and states are the same on ARM and x86, so run-ahead and netplay wor
 
 ## Legal
 
-- **Your own games.** arqSNES comes with no games or firmware and doesn't download any. Play only
-  games you own, dumped from your own cartridges or bought legally.
-- **Nothing is shared in netplay.** Each player needs their own copy of the game and of any firmware
-  it needs.
+- **Your own games.** arqSNES comes with open reliaBIOS firmware for the DSP-1 and DSP-1B. It comes
+  with no games and doesn't download games or firmware. Play only games you own, dumped from your
+  own cartridges or bought legally.
+- **Netplay.** Each player needs the same game and, for games that use firmware, the same firmware
+  bytes. For DSP-1 games, everyone can use the same version of the built-in firmware.
 - **Not Nintendo.** arqSNES is an independent project, not affiliated with or endorsed by Nintendo.
   Super Nintendo, Super Famicom, Satellaview, Sufami Turbo and Super Game Boy are trademarks of
   Nintendo.
@@ -23,11 +24,12 @@ the others, and states are the same on ARM and x86, so run-ahead and netplay wor
 
 - Cartridges on plain boards (LoROM, HiROM and their extended forms, with or without save RAM), and
   on boards with an NEC DSP (DSP-1 to DSP-4, ST010, ST011), an SA-1, a Super FX, an S-DD1, an OBC1,
-  a Cx4, an SPC7110 or an ST018, and with the Epson or Sharp real-time clock. Games with a DSP or the
-  ST018 need its firmware (`dsp1.rom`, `dsp1b.rom`, `st010.rom`, `st018.rom` and so on, or the
-  `.program.rom` and `.data.rom` halves) in the system folder, unless the dump carries it. The Cx4
-  needs no file: its data ROM is tables of reciprocals, square roots and trigonometry, which the core
-  works out.
+  a Cx4, an SPC7110 or an ST018, and with the Epson or Sharp real-time clock. DSP-1 and DSP-1B games
+  can use the built-in reliaBIOS firmware. Firmware at the end of the game file takes precedence,
+  followed by `dsp1.rom` or `dsp1b.rom` in the system folder, then the `.program.rom` and `.data.rom`
+  halves; the built-in one is the backup when there is none. DSP-1 Firmware on Built-In, in the System
+  options, uses it even where there is a file. DSP-2 through DSP-4, ST010, ST011 and ST018 still need
+  their own firmware. The core computes the Cx4's data ROM tables, so the Cx4 needs no file.
 - BS-X memory packs (`.bs`, with `BS-X.bin`), in the BS-X cartridge with its receiver, and on their
   own boards.
 - Sufami Turbo cartridges (`.st`, with `STBIOS.bin`).
@@ -40,6 +42,13 @@ the others, and states are the same on ARM and x86, so run-ahead and netplay wor
   Turbo's slot B, a memory pack in a slotted cartridge, or a chosen Game Boy game in a Super Game Boy
   cartridge.
 - IPS, UPS and BPS patches beside the game, which RetroArch and the app apply.
+
+New NEC DSP save states record the firmware in use. Use the same firmware when loading a state.
+Older states load with the firmware currently selected for the game. If you switch firmware, restart
+the game and use the game's own save. During rollback, the core also checks the firmware on
+incoming states. The standalone app checks the NEC DSP firmware when joining another arqSNES
+standalone app; when the players' differ, the host can set DSP-1 Firmware to Built-In and the others
+join on it, whatever files they have. Other frontends should use matching firmware before connecting.
 
 ## Controls
 
@@ -69,7 +78,9 @@ With an NTT Data Keypad plugged in, L3 (the left stick pressed) opens its keys o
 bottom of the picture, and closes them again (On-Screen Keyboard). The D-pad or either stick moves, A,
 L2 or R2 presses a key, X is C, Start is A, and Y holds a key down until it's pressed again. On a touch
 screen, touch the keys. The game doesn't get that pad meanwhile, so the page buttons, B and A are there
-too. L3 isn't turbo L for that player.
+too. L3 isn't turbo L for that player. R3 (the right stick pressed), or the arrow in the keys' corner,
+moves them to the picture's other end. Keyboard Position is where they open, Keyboard Opacity how much
+of the picture they hide, and Keyboard Typing Buttons can have L and R press keys in place of L2 and R2.
 
 ## Options
 
@@ -87,6 +98,7 @@ with Layer Selection or Channel Selection on.
 | | SA-1 Recompiler (Fast and Balanced, x86-64 and AArch64) | On, Off |
 | | Super Game Boy Recompiler (x86-64, AArch64 and 32-bit ARM) | Off, On |
 | | Region (restarts the game) | Auto (from the header), NTSC, PAL |
+| | DSP-1 Firmware (from the next start or Restart) | Your File, Else Built-In; Built-In |
 | | Power-On RAM | Cleared, Patterned |
 | | CPU Clock, Super FX Clock, SA-1 Clock | 100%, 25% to 400% |
 | Video | Aspect Ratio | Console pixels (8:7), 4:3, Square pixels |
@@ -111,8 +123,10 @@ with Layer Selection or Channel Selection on.
 | | Channel Selection | Off, On (shows the switches below; Off plays everything) |
 | | Game Boy, MSU-1, Voice 1 to 8 | On, Off (a channel keeps its volume for when it's back on) |
 | Input | On-Screen Keyboard (with an NTT Data Keypad) | On, Off |
+| | Keyboard Opacity | 50%, 10% to 100% in tenths |
+| | Keyboard Position | Bottom, Top |
+| | Keyboard Typing Buttons | Auto (L2 and R2), L and R, L2 and R2 |
 | | Turbo Buttons | Off, A, B, X, Y, A and B, X and Y, all four |
-| | On-Screen Keyboard (with an NTT Data Keypad plugged in) | On, Off |
 | | Turbo Button Period (A, B, X, Y) | 4 frames, 2 to 60 frames |
 | | Turbo L and R Period (L3, R3) | 4 frames, 2 to 60 frames |
 | | Right Stick Turbo | On, Off |
@@ -244,8 +258,8 @@ system.
 
 The app's settings are in `~/.config/arq_snes/frontend.cfg`, the core's options in
 `~/.config/arq_snes/arq_snes.cfg` and the recent games in `~/.config/arq_snes/recent.txt`. Firmware
-goes in `~/.config/arq_snes/system`, and saves, states, screenshots and cheats in
-`~/.local/share/arq_snes`. On ROCKNIX, the app follows ROCKNIX's other standalone emulators: firmware
+goes in `~/.config/arq_snes/system`, including optional DSP-1 and DSP-1B overrides. Saves, states,
+screenshots and cheats go in `~/.local/share/arq_snes`. On ROCKNIX, the app follows ROCKNIX's other standalone emulators: firmware
 comes from `roms/bios`, saves sit beside the games, and states and screenshots go in
 `roms/savestates` and `roms/screenshots`. Saves and Folders in the app's settings changes each of
 these.
@@ -258,3 +272,5 @@ GPL-2.0-or-later; see [LICENSE](LICENSE). The code ported from ares keeps ares's
 [LICENSES/ISC-ares.txt](LICENSES/ISC-ares.txt). Arqulators' `gb/` is arqGBA's Game Boy core,
 GPL-2.0-or-later, with SameBoy's notice for the parts that follow it in
 [LICENSES/SameBoy.txt](LICENSES/SameBoy.txt). The app's own licenses are in `arqulators/`.
+
+The built-in DSP-1 firmware is MPL-2.0. Its source and refresh instructions are in [bios/README.md](bios/README.md).

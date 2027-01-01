@@ -83,7 +83,7 @@ static u32 waitFrom;
 // Fast mode looks at taken branches back a little way for loops the CPU waits in.
 static void fastBranch(void);
 static bool fastBranchLong(void);
-// Balanced mode with an SA-1: loops that wait for it are looked for (pollBranch).
+// Balanced and Fast with an SA-1: loops that wait for it are looked for (pollBranch).
 static bool pollTrack;
 static void pollBranch(void);
 // A BRL (0x82) back further can close a loop too: it is rare in loops that do work.
@@ -696,6 +696,7 @@ static struct {
 	u8 apuSeen[4];
 	u64 apuLast;
 	bool quiet;   // no event in the turn before the one kept, whose DMA or interrupt it would have had
+	u64 turn;     // the length of a turn without one, for as long as the loop goes round the same (0: not known)
 	u8 sa1Count;  // the SA-1's I-RAM and BW-RAM bytes the turn read (sa1WatchCPU)
 	u32 sa1Read[2];
 	bool sa1Status;  // it read the SA-1's status ($2300), when, and when it last read that or $2301
@@ -714,7 +715,7 @@ static struct {
 	u32 catches;
 	bool quiet;
 } sa1Wait;
-// Balanced mode: the S-CPU waiting in a loop for the SA-1, as wait above. What the turn read of what the
+// Balanced and Fast: the S-CPU waiting in a loop for the SA-1, as wait above. What the turn read of what the
 // SA-1 can change; a skip can leave the next turn's first reads (hold) to read as they did.
 static struct {
 	bool valid, quiet, unsafe;
@@ -781,11 +782,12 @@ static void apuPaceTell(void) {
 void cpuFrameStart(void) {
 	clockLeft = 0;
 	wait.valid = false;
+	wait.turn = 0;
 	wait.catches = fastCatches;
 	fastPlan();
 	fastWaitChoose();
 	plainPages = !systemBalanced || systemFast || inputGuns || systemCpuClock != 4 ? noPages : cart.sdd1 || cart.sa1 ? busFastPages : busDirectPages;
-	pollTrack = systemBalanced && !systemFast && cart.sa1 && !inputGuns && systemCpuClock == 4 && systemSa1Clock == 4;
+	pollTrack = systemBalanced && cart.sa1 && !inputGuns && systemCpuClock == 4 && systemSa1Clock == 4;
 	poll.valid = false;
 	poll.unsafe = true;
 	poll.count = 0;
@@ -904,6 +906,8 @@ static __attribute__((noinline)) u8 readSlow(u32 address) {
 			wait.hvbjoy = true;
 		} else if ((address & 0x40ffc0) == 0x2140) {
 			wait.apu = true;
+		} else if (pollTrack && sa1PollReads(address)) {
+			// What the SA-1 can change is pollBranch's. The two below are for other clocks than 100%.
 		} else if (cart.sa1 && wait.sa1Count < 2 && sa1WatchCPU(address) != ~0u) {
 			// The SA-1's I-RAM and BW-RAM change only as the SA-1 writes them, which a skip stops at.
 			wait.sa1Read[wait.sa1Count++] = sa1WatchCPU(address);
@@ -1957,9 +1961,41 @@ static bool hdmaKeepsMemory(void) {
 	return true;
 }
 
+// Whether an IRQ can come as the next line starts, or so soon after that a turn could take it past.
+static bool fastIrqNextLine(u32 line) {
+	if (cpu.io.virqEnable && line != cpu.io.vtime && line != cpu.io.vtime + 1u) {
+		return false;
+	}
+	if (cpu.io.hirqEnable) {
+		return cpu.io.htime < 0x400 || (u32) cpu.io.htime + 10 >= cpu.counter.hperiod;
+	}
+	return cpu.io.virqEnable;
+}
+
+// Where in the line the next event comes that a turn can't be taken through whole, as the CPU would see it
+// part way: an interrupt, V blank starting or ending, or an HDMA, whose length depends on the clock it
+// starts at (~0: none in this line).
+static u32 fastStopAt(void) {
+	u32 h = cpu.counter.hcounter, line = cpu.counter.vcounter + 1u, stop = ~0u;
+	if (line == ppu.state.vdisp || line >= cpu.counter.vperiod - 1u || fastIrqNextLine(line)) {
+		stop = cpu.counter.hperiod;
+	}
+	if (cpu.io.hirqEnable && (u32) cpu.io.htime + 10 > h && (u32) cpu.io.htime + 10 < stop) {
+		stop = cpu.io.htime + 10;
+	}
+	if (!cpu.status.hdmaSetupTriggered && hdmaEnable() && (u32) cpu.status.hdmaSetupPosition < stop) {
+		stop = cpu.status.hdmaSetupPosition;
+	}
+	if (!cpu.status.hdmaTriggered && hdmaActive() && (u32) cpu.status.hdmaPosition < stop) {
+		stop = cpu.status.hdmaPosition;
+	}
+	return stop;
+}
+
 // A loop that reads neither $4212 nor the APU's ports reads the same past the counters' events: the turns
-// to the next one are taken with the one it falls in, the event seen to, and so on until one can end the
-// wait or the GSU stops. So does one only $4212's V blank bit decides (vblank), up to where that changes.
+// to the next one are taken with the one it falls in, the event seen to, and so on until one comes that
+// the CPU would see part way through a turn (fastStopAt), which is run, or the GSU stops. So does one only
+// $4212's V blank bit decides (vblank), up to where that changes.
 static void fastSkipTurns(u64 turn, bool hvbjoy, bool apu, u64 apuBack, bool vblank) {
 	fastCatchUp();
 	if (!fastSkipOnce(turn, hvbjoy, apu, apuBack) || hvbjoy || apu) {
@@ -1969,6 +2005,14 @@ static void fastSkipTurns(u64 turn, bool hvbjoy, bool apu, u64 apuBack, bool vbl
 	for (;;) {
 		u32 h = cpu.counter.hcounter;
 		u64 turns = fastNext > h ? (fastNext - h + clocks - 1) / clocks : 1;
+		// (A DRAM refresh in the last turn makes it 40 clocks longer.)
+		const bool last = h + turns * clocks + 40 >= fastStopAt();
+		if (last) {
+			turns = fastNext > h ? (fastNext - h - 1) / clocks : 0;
+			if (!turns) {
+				return;
+			}
+		}
 		if (cart.gsu) {
 			u64 stopped = gsuRunTo(cpu.th.clock + turns * turn);
 			if (stopped != ~0ull) {
@@ -1988,6 +2032,9 @@ static void fastSkipTurns(u64 turn, bool hvbjoy, bool apu, u64 apuBack, bool vbl
 			}
 		}
 		fastTakeTurns(turns, turn);
+		if (last) {
+			return;
+		}
 		u32 line = cpu.counter.vcounter;
 		fastCatch();
 		if (vblank && cpu.counter.vcounter != line && (cpu.counter.vcounter == ppu.state.vdisp || cpu.counter.vcounter == 0)) {
@@ -2058,6 +2105,17 @@ static void fastSa1StatusTurn(u32 pc) {
 
 static void fastBranch(void) {
 	fastCatchUp();
+	if (pollTrack) {
+		if (poll.count) {
+			// A turn that read what the SA-1 can change.
+			poll.unsafe |= wait.unsafe || wait.hvbjoy || wait.apu;
+			pollBranch();
+			wait.valid = wait.unsafe = wait.hvbjoy = wait.apu = false;
+			wait.apuRead = 0;
+			return;
+		}
+		poll.valid = poll.unsafe = false;
+	}
 	u32 pc = R.pc.d;
 	// A short jump back. A turn that wrote, or read what can change, starts over; after a clean one
 	// the registers are kept, and the same turn again with the same registers and no event inside
@@ -2079,10 +2137,21 @@ static void fastBranch(void) {
 	}
 	const u8* regs = (const u8*) &R + WAIT_FROM;
 	bool quiet = wait.catches == fastCatches;
-	if (wait.valid && wait.quiet && quiet && pc == wait.pc && R.mdr == wait.mdr && !memcmp(regs, wait.regs, WAIT_SIZE) && !cpu.status.interruptPending &&
-	    !cpu.status.dmaActive && !cpu.status.dmaPending && !cpu.status.hdmaPending) {
+	const bool same = wait.valid && pc == wait.pc && R.mdr == wait.mdr && !memcmp(regs, wait.regs, WAIT_SIZE);
+	const bool measured = quiet && wait.quiet;
+	if (!same) {
+		wait.turn = 0;
+	} else if (measured) {
+		wait.turn = cpu.th.clock - wait.clock;
+	}
+	// After an event, a loop that reads only memory (or the GSU's status) goes on at the length it had, once
+	// no interrupt the event brought is on its way. (A handler that wrote anything made the turn unsafe; an
+	// HDMA can write what the loop reads.)
+	const bool settled = measured || (!hvbjoy && !apu && !cpu.status.irqLine && !cpu.status.nmiTransition && !cpu.status.irqTransition && !R.irq &&
+	                                 hdmaKeepsMemory());
+	if (same && settled && wait.turn && !cpu.status.interruptPending && !cpu.status.dmaActive && !cpu.status.dmaPending && !cpu.status.hdmaPending) {
 		bool vblank = hvbjoy && !apu && fastVblankLoop(waitFrom);
-		fastSkipTurns(cpu.th.clock - wait.clock, hvbjoy && !vblank, apu, cpu.th.clock - wait.apuLast, vblank);
+		fastSkipTurns(wait.turn, hvbjoy && !vblank, apu, cpu.th.clock - wait.apuLast, vblank);
 	}
 	wait.valid = true;
 	wait.pc = pc;
@@ -2095,7 +2164,7 @@ static void fastBranch(void) {
 	wait.sa1Count = 0;
 }
 
-// Balanced mode: a short jump back, with an SA-1. A turn that read plain memory and what the SA-1 can change,
+// Balanced and Fast: a short jump back, with an SA-1. A turn that read plain memory and what the SA-1 can change,
 // and came round with the same registers, comes round so again while those read the same: the turns that
 // end before the counters' next event are left out up to the one that reads another. Its length is that of
 // the last turn no event fell in.
@@ -2228,11 +2297,15 @@ void cpuMain(void) {
 		idle();
 		if (!R.wai) {
 			idle();
-		} else if (fastAccess() && !cpu.status.interruptPending && !cpu.status.dmaActive && !cpu.status.dmaPending &&
-		           !cpu.status.hdmaPending) {
-			// Fast mode: it idles as a loop of one 6-clock turn would, to what can end the wait.
-			wait.sa1Count = 0;
-			fastSkipTurns(cpu.th.scalar * 6, false, false, 0, false);
+		} else if (fastAccess()) {
+			// Fast mode: it idles as a loop of one 6-clock turn would, to what can end the wait, unless the
+			// event just seen to does.
+			fastCatchUp();
+			if (!cpu.status.interruptPending && !cpu.status.dmaActive && !cpu.status.dmaPending && !cpu.status.hdmaPending &&
+			    !cpu.status.nmiTransition && !cpu.status.irqTransition && !cpu.status.irqLine && !R.irq && !sys.frameEvent) {
+				wait.sa1Count = 0;
+				fastSkipTurns(cpu.th.scalar * 6, false, false, 0, false);
+			}
 		}
 		return;
 	}

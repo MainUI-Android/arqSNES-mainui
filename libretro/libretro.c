@@ -1132,7 +1132,7 @@ static void readPads(void) {
 	if (oskHas()) {
 		unsigned player = playerOf[keypadPort()];
 		oskUpdate(oskButtons(inputState, player, padHeld(player, RETRO_DEVICE_ID_JOYPAD_L3)));
-		// L2 and R2 press its keys.
+		// L2 and R2 may press its keys.
 		typing = oskTakesPad() && player == 0;
 	}
 	bool fastForward = !netplaySeen && !typing && (padHeld(0, RETRO_DEVICE_ID_JOYPAD_R2) || (!aiming() && padHeld(0, RETRO_DEVICE_ID_JOYPAD_L2)));
@@ -1258,6 +1258,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_snes_region", "Region", NULL,
 		"NTSC (60 fps) or PAL (50 fps). Auto follows the game's header. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "NTSC", NULL }, { "PAL", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_snes_dsp1_firmware", "DSP-1 Firmware", NULL,
+		"Your dsp1.rom or dsp1b.rom from the system folder, with the built-in firmware as the backup when there is "
+		"none, or always the built-in one. In netplay everyone needs the same. Applies on Restart.",
+		NULL, "system", { { "Your File, Else Built-In", NULL }, { "Built-In", NULL }, { NULL, NULL } }, "Your File, Else Built-In" },
 	{ "arq_snes_cpu_clock", "CPU Clock", NULL,
 		"Above 100%: less slowdown. Above 200%: some games don't start.",
 		NULL, "system", CLOCK_VALUES, "100%" },
@@ -1369,6 +1373,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"L3 opens the NTT Data Keypad's keys on the screen. The D-pad or a stick moves, A, L2 or R2 presses, X is "
 		"C, Start is A and Y holds a key; or touch the keys. L3 isn't turbo L then.",
 		NULL, "input", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_snes_osk_opacity", "Keyboard Opacity", NULL,
+		"How much of the picture the on-screen keys hide.",
+		NULL, "input", { OSK_OPACITY_VALUES, { NULL, NULL } }, "50" },
+	{ "arq_snes_osk_place", "Keyboard Position", NULL,
+		"Where on the picture the on-screen keys open. R3, or the arrow in their corner, moves them to the other end.",
+		NULL, "input", { { "bottom", "Bottom" }, { "top", "Top" }, { NULL, NULL } }, "bottom" },
+	{ "arq_snes_osk_type", "Keyboard Typing Buttons", NULL,
+		"The buttons that press the key the highlight is on, besides A. Auto: L2 and R2.",
+		NULL, "input", { { "auto", "Auto" }, { "l_r", "L and R" }, { "l2_r2", "L2 and R2" }, { NULL, NULL } }, "auto" },
 	{ "arq_snes_turbo_buttons", "Turbo Buttons", NULL,
 		"Buttons that repeat while held. L3 and R3 are turbo L and R, and the right stick turbo A, B, X and Y "
 		"(Right Stick Turbo).",
@@ -1498,6 +1511,7 @@ static bool showOptions(void) {
 		{ "arq_snes_widescreen", !optionIs(environment, "arq_snes_mode", "Exact") },
 		{ "arq_snes_widescreen_layers", wide },
 		{ "arq_snes_widescreen_sprites", wide },
+		{ "arq_snes_dsp1_firmware", !loaded || cart.dsp1Choice },
 		{ "arq_snes_superfx_clock", !loaded || cart.gsu },
 		{ "arq_snes_sa1_clock", !loaded || cart.sa1 },
 		{ "arq_snes_gun_aim", guns },
@@ -1515,6 +1529,9 @@ static bool showOptions(void) {
 		{ "arq_snes_port1", !portsChosen },
 		{ "arq_snes_port2", !portsChosen },
 		{ "arq_snes_osk", !loaded || keypadPort() >= 0 },
+		{ "arq_snes_osk_opacity", !loaded || oskHas() },
+		{ "arq_snes_osk_place", !loaded || oskHas() },
+		{ "arq_snes_osk_type", !loaded || oskHas() },
 		{ "arq_snes_layer_bg1", layers },
 		{ "arq_snes_layer_bg2", layers },
 		{ "arq_snes_layer_bg3", layers },
@@ -1661,7 +1678,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqSNES";
-	info->library_version = "1.5.1";
+	info->library_version = "1.6";
 	info->valid_extensions = "sfc|smc|bs|st|gb|gbc";
 	info->need_fullpath = false;
 	info->block_extract = false;
@@ -1892,8 +1909,15 @@ static void readPortOptions(void) {
 	}
 }
 
+// Read as a game starts and on Restart.
+static void readDsp1Option(void) {
+	cartDsp1BuiltIn = optionIs(environment, "arq_snes_dsp1_firmware", "Built-In");
+}
+
 void retro_reset(void) {
 	if (loaded) {
+		readDsp1Option();
+		cartDsp1Reload();
 		systemPower(true);
 	}
 #ifdef ARQ_SNES_HW
@@ -1975,7 +1999,7 @@ static bool skipThisFrame(void) {
 	return skip;
 }
 
-// The part of a picture shown with the keypad over its bottom: in a picture of its own, as the console's may
+// The part of a picture shown with the keypad over it: in a picture of its own, as the console's may
 // be given again.
 static const u16* withKeypad(const u16* picture, u32* pitch, const struct Shown* part) {
 	static u16* drawn;
@@ -2134,19 +2158,25 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
+	if (!loaded) {
+		return false;
+	}
+	if (!stateLoad(data, size)) {
+		if (stateFirmwareMismatch(data, size)) {
+			loadError("This state uses different NEC DSP firmware. Use the same firmware to load the state or play online.");
+		}
+		return false;
+	}
 	checkNetplay();
 	sinceState = 0;
 	// A state loaded before the first frame has the clocks the files would have set.
 	rtcApplied = true;
-	bool done = loaded && stateLoad(data, size);
-	if (done) {
-		size_t at = stateSize();
-		oskLoad((const u8*) data + (size > at ? at : 0), size > at ? size - at : 0);
-	}
+	const size_t at = stateTrailerOffset(data);
+	oskLoad((const u8*) data + (size > at ? at : 0), size > at ? size - at : 0);
 #ifdef ARQ_SNES_HW
 	gpuNextPicture();
 #endif
-	return done;
+	return true;
 }
 
 void retro_cheat_reset(void) {
@@ -2360,6 +2390,11 @@ static void readOptions(void) {
 	dspGameBoyVolume = volumeOption("arq_snes_volume_gameboy", "gameboy");
 	dspMsu1Volume = volumeOption("arq_snes_volume_msu1", "msu1");
 	dspListenUpdate();
+	const char* const opacity = optionValue(environment, "arq_snes_osk_opacity");
+	oskOpacity(opacity && atoi(opacity) > 0 ? (unsigned) atoi(opacity) : 50);
+	oskAtTop(optionIs(environment, "arq_snes_osk_place", "top"));
+	oskTypeWith(optionIs(environment, "arq_snes_osk_type", "l_r") ? OSK_TYPE_L_R :
+	            optionIs(environment, "arq_snes_osk_type", "l2_r2") ? OSK_TYPE_L2_R2 : OSK_TYPE_AUTO);
 	allowOpposing = optionIs(environment, "arq_snes_opposing", "On");
 	systemFrameAtVblank = !optionIs(environment, "arq_snes_low_latency", "Off");
 	bool leftStick = !optionIs(environment, "arq_snes_left_stick_dpad", "Off");
@@ -2545,6 +2580,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	askRenderer();
 	// The Super Game Boy's Game Boy starts as the option has it, generating no code when it's Off.
 	sgbSetRecompiler(optionIs(environment, "arq_snes_sgb_recompiler", "On"));
+	readDsp1Option();
 
 	// Its codes come off before the game they changed goes.
 	cheatReset();
@@ -2633,6 +2669,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 	}
 	askRenderer();
 	sgbSetRecompiler(optionIs(environment, "arq_snes_sgb_recompiler", "On"));
+	readDsp1Option();
 	free(game);
 	game = NULL;
 	size_t size = 0;
