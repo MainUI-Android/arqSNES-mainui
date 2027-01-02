@@ -269,7 +269,37 @@ static bool rdnmi(void) {
 	return result;
 }
 
+// Balanced: an IRQ just raised (fastIrq) is held as in Exact, where the poll that raises it, 10 clocks past
+// its place, is followed four clocks later by the one that lets the CPU see it. Until then $4211 doesn't
+// clear it either. Fast has no such wait.
+static __attribute__((noinline)) bool irqHeldLook(void) {
+	u32 h = cpu.counter.hcounter, from = cpu.io.hirqEnable ? cpu.io.htime + 10u : 0, to = from + 4;
+	bool line = !cpu.io.virqEnable || cpu.counter.vcounter == cpu.io.vtime;
+	if (!cpu.io.hirqEnable) {
+		// Raised as the line starts.
+		to = 14;
+	} else if (from >= cpu.counter.hperiod) {
+		// Its place is in the next line's first clocks.
+		from = 0;
+		to = to > cpu.counter.lastHperiod ? to - cpu.counter.lastHperiod : 0;
+		line = true;
+	}
+	if (systemFast || !line || h < from || h >= to) {
+		cpu.status.irqHold = 0;
+	}
+	return cpu.status.irqHold;
+}
+
+// Kept small, as it is asked at every instruction's end while an IRQ is up.
+static inline bool irqHeld(void) {
+	return cpu.status.irqHold && (!systemBalanced || irqHeldLook());
+}
+
 static bool timeup(void) {
+	// (Without an H position Balanced raises it as the line starts.)
+	if (irqHeld() && systemBalanced && !cpu.io.hirqEnable && cpu.counter.hcounter < 10) {
+		return false;
+	}
 	bool result = cpu.status.irqLine;
 	if (!cpu.status.irqHold) {
 		cpu.status.irqLine = 0;
@@ -302,7 +332,7 @@ static void lastCycleLook(void) {
 	fastCatchUp();
 	// The IRQ is a level: Exact's polls find it again every few clocks while it stays up, so one
 	// looked for while I was set isn't lost. Balanced and Fast poll only here.
-	if (systemBalanced && cpu.status.irqLine && cpu.io.irqEnable) {
+	if (systemBalanced && cpu.status.irqLine && cpu.io.irqEnable && !irqHeld()) {
 		cpu.status.irqTransition = 1;
 	}
 	// Balanced and Fast raise the NMI as the first line below the picture starts; Exact's polls see it
@@ -455,17 +485,29 @@ static bool fastIrqLevel(void) {
 	return valid;
 }
 
-static void fastIrq(void) {
-	if (raiseTo(&cpu.status.irqValid, fastIrqLevel())) {
-		cpu.status.irqLine = 1;
+static void fastIrqRaise(void) {
+	// One still up from before is seen at once.
+	cpu.status.irqHold = !systemFast && !cpu.status.irqLine;
+	cpu.status.irqLine = 1;
+	if (!irqHeld()) {
 		cpu.status.irqTransition = 1;
 	}
 }
 
-// Balanced and Fast: new IRQ times or enables take the level where the counters are without raising it,
-// as a place this line has passed doesn't come again; one still ahead is planned for.
+static void fastIrq(void) {
+	if (raiseTo(&cpu.status.irqValid, fastIrqLevel())) {
+		fastIrqRaise();
+	}
+}
+
+// Balanced and Fast: new IRQ times or enables. With an H position they take the level where the counters are
+// without raising it, as a place this line has passed doesn't come again; one still ahead is planned for.
+// Without one the whole line is the place: an IRQ enabled, or moved to it, on its line is raised there.
 static void fastIrqSettle(void) {
-	cpu.status.irqValid = fastIrqLevel();
+	bool raised = raiseTo(&cpu.status.irqValid, fastIrqLevel());
+	if (raised && !cpu.io.hirqEnable) {
+		fastIrqRaise();
+	}
 	cpuFastReplan();
 }
 
